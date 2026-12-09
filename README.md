@@ -1,0 +1,135 @@
+# mlx-flashkv
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Apple Silicon](https://img.shields.io/badge/Platform-Apple%20Silicon%20%7C%20Metal-black.svg)](README.md)
+[![Stack: Rust + MLX](https://img.shields.io/badge/Stack-Rust%20%2B%20Python%20%2F%20MLX-orange.svg)](pyproject.toml)
+
+A Mac-native split-phase NVMe SSD KV-cache offloading engine for **Apple Silicon + MLX** (native Rust & Metal core `mflashkv_mac`), inspired by MiniMax's MFlashKV architecture. Uses Rust, C ABI, Metal Unified Memory (`MTLBuffer` with zero-copy MLX integration), and Python bindings to run long-context sparse-attention models such as **Qwen4-35B-A3B** (hybrid DeltaNet + Qwen Sparse Attention) on a 24 GiB Apple Silicon Mac with bounded RAM.
+
+## Architecture
+
+1. **Zero-Copy Metal Unified Pool (`src/lib.rs`, `src/metal_shim.mm`)**:
+   - Allocates the KV hot pool directly inside an MLX-backed Metal Unified Memory buffer (`open_mlx_zero_copy_engine`), so NVMe `F_NOCACHE` pread misses land in GPU-accessible memory with **0 CPU→GPU copies**.
+2. **Write-Through Warm Pool (`warm_writes=True`)**:
+   - Completed 16 KiB KV pages (8 tokens in `bf16`, 16 tokens in `int8`) flush asynchronously to SSD via `F_NOCACHE` while immediately populating the LRU hot pool, avoiding immediate read-back overhead.
+3. **Configurable Quantization & Fast-Path Dispatch (`MFlashSsdConfig`)**:
+   - **`quant_bits=16` (`MFlashSsdConfig.exact`)**: Bit-exact `bfloat16` SSD pages matching native `QSAKVCache`.
+   - **`quant_bits=8` (`MFlashSsdConfig.int8_fast`)**: Per-token symmetric `int8` SSD pages + Metal dequant-gather kernels, halving SSD usage and doubling hot-pool capacity.
+   - **`gpu_direct_hit=True`**: Skips CPU/Rust FFI sync on the GPU when `eviction_count() == 0`, falling back cleanly to LRU once evictions begin.
+   - **`sparse_prefill=True`**: Multi-wave sparse prefill compaction fetching only QSA-selected prior blocks on SSD rather than full prefix history.
+4. **Cross-Turn SSD Persistence (`src/kv_store.rs`)**:
+   - Checkpoints metadata and SSD pages (`engine.checkpoint()`) so subsequent turns reopen cleanly without re-prefilling history.
+
+## Building & Testing
+
+Prerequisites: macOS on Apple Silicon (`clang++`, Rust toolchain via `cargo`, Python `>=3.10`, and `mlx` / `mlx-vlm` for Qwen4 tests).
+
+```bash
+git clone https://github.com/okaybroda/mlx-flashkv.git && cd mlx-flashkv
+
+# Build native dylib (release) and run Rust unit tests
+cargo build --release
+cargo test --release
+
+# Verify Python ctypes bridge
+python3 python/test_bridge.py
+
+# Verify Qwen4-35B-A3B MLX + Metal SSD unit tests
+.venv/bin/python python/test_qwen4_ssd.py
+```
+
+## Quickstart (`MFlashSsdConfig`)
+
+```python
+import mlx.core as mx
+import mlx_vlm
+from mlx_qwen4_ssd import (
+    MFlashSsdConfig,
+    create_qwen4_ssd_session,
+    enable_qwen4_extended_ple_layouts,
+    prepare_qwen4_external_ple_view,
+)
+
+# Prevent macOS RAM compressor thrashing on 24 GiB Macs (<= max_recommended_working_set_size)
+max_rec = int(mx.device_info().get("max_recommended_working_set_size", 16 * (1024**3)))
+mx.set_wired_limit(min(int(16.5 * (1024**3)), max_rec))
+
+# Official mlx-community Qwen4-35B-A3B checkpoint with zero-copy hard-linked external PLE mmap view
+enable_qwen4_extended_ple_layouts()
+model_view = prepare_qwen4_external_ple_view(
+    "/path/to/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-oQ2.5e-mtp/snapshots/<rev>",
+    "/path/to/cache/Qwen4-35B-A3B-oQ2.5e-mtp-extple",
+)
+model, processor = mlx_vlm.load(str(model_view))
+lm = model.language_model
+
+# Choose bit-exact bf16 or 2x-capacity int8 preset:
+# Use hot_pool_mib=128 (or 512 with wired_limit=16.5 GiB) for intact oQ2.5e-mtp VLM on 24 GiB Macs
+# cfg = MFlashSsdConfig.exact("/tmp/qwen4_kv.mflashkv", hot_pool_mib=128, gpu_direct_hit=True)
+cfg = MFlashSsdConfig.int8_fast("/tmp/qwen4_kv.mflashkv", hot_pool_mib=512)
+
+engine, caches = create_qwen4_ssd_session(lm, cfg)
+try:
+    # Pass `caches` directly to `lm(tokens, cache=caches)`
+    ...
+finally:
+    engine.close()
+```
+
+### Configurable Options (`MFlashSsdConfig`)
+
+| Option | Default | Description |
+|---|---:|---|
+| `quant_bits` | `16` | `16` (`bfloat16`, bit-exact) or `8` (symmetric `int8`, 2× hot-pool & SSD capacity) |
+| `warm_writes` | `True` | Populate hot LRU pool directly when flushing new pages to SSD |
+| `gpu_direct_hit` | `False` | Bypass CPU/Rust FFI sync via direct GPU page-to-slot table while `eviction_count == 0` |
+| `sparse_prefill` | `True` | Compact prior SSD KV blocks during chunked prefill (`< 90%` selected blocks) |
+| `hot_pool_mib` | `128` | Size of zero-copy Metal hot pool in MiB (`128 MiB` for intact `oQ2.5e-mtp` VLM on 24 GiB Macs; `512 MiB+` on 32 GiB+) |
+| `max_disk_bytes` | `8 GiB` | Maximum size cap for `.mflashkv` backing store |
+
+## Headline Benchmarks (Qwen4-35B-A3B on 24 GiB M4 Pro)
+
+| Benchmark | Model / Config | Context | Prefill / Steady Decode | QSA Cache RAM vs Full-RAM | Peak MLX Mem | Accuracy / Recall |
+|---|---|---:|---:|---|---|---|
+| Exact `bf16` + GPU-Direct | `oQ2.5e-mtp` (`128M`, `quant_bits=16, gpu_direct_hit=True`) | `4,096` | `505.7` / **`42.1 tok/s` (`112.3%` RAM)** | `12.89 MiB` vs `97.75 MiB` | `15.84 GiB` | `32/32` exact greedy tokens (`diff=0.00000`) |
+| Compact `int8` + GPU-Direct | `oQ2.5e-mtp` (`128M`, `quant_bits=8, gpu_direct_hit=True`) | `8,192` | `504.4` / **`43.0 tok/s` (`115.3%` RAM)** | `26.33 MiB` vs `190.41 MiB` (`7.2×`) | `15.86 GiB` | `needle_ok=True` (`"copper-falcon-492"`, `"418 Hz"`) |
+| **32K Chat-Templated Needle** | `oQ2.5e-mtp` intact VLM (`128M`, `int8_fast`, wired `16.0G`) | **`32,747`** | **`377.2` / `19.8 tok/s`** (`91.5%` hit) | **`103.97 MiB` vs `741.47 MiB`** (`7.1×`) | **`15.99 GiB`** | **`needle_ok=True`**, 32/32 tokens identical to `bf16` |
+| **100K Chat-Templated Needle** | `oQ2.5e-mtp` intact VLM (`512M`, `int8_fast`, wired `16.5G`) | **`99,999`** | `327.1–442.3` (`<=60K`) / **`17.7 tok/s`** (`98.6%` hit) | **`316.91 MiB` vs `2,262.09 MiB`** (**`1.90 GiB` saved**) | **`15.70 GiB`** *(flat 60K→100K)* | **`needle_ok=True`** *(exact sentence recalled)* |
+| **140K+ Context Push** | 2-bit Qwen4 (`512M` pool, `int8_fast`, sparse prefill) | **`140,071`** | `128.6–458.6 tok/s` prefill / `23.8 tok/s` (`100K`) | **`443.6 MiB` vs `~3,168 MiB`** | **`15.76 GiB`** *(flat 50K→140K)* | 100% sparse compacted prefill beyond `60K` |
+
+Detailed round-by-round benchmarks—including the full ablation table, `100K → 140K+` scaling, `mx.set_wired_limit` tuning, and the macOS `16.0 GiB` Metal wired-limit findings—are in [BENCHMARKS.md](BENCHMARKS.md).
+
+## Running Benchmarks & Model Selection
+
+- **24 GiB Apple Silicon Macs (recommended):** [`mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp) prepared with `prepare_qwen4_external_ple_view()` (`13.52 GiB` full intact VLM resident; pair with `hot_pool_mib=128`).
+- **32 GiB+ Macs:** [`mlx-community/Qwen4-35B-A3B-oQ3e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp) (`16.36 GiB` intact VLM) or [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit) with `hot_pool_mib=512`–`1024`.
+
+All benchmark scripts accept `--model` or `MFLASHKV_MODEL`:
+
+```bash
+.venv/bin/python python/bench_ablation.py --model /path/to/Qwen4-35B-A3B-oQ2.5e-mtp-extple
+.venv/bin/python python/bench_long_context.py --model /path/to/Qwen4-35B-A3B-oQ2.5e-mtp-extple --quant-bits 8 --gpu-direct --hot-pool-mib 512 --wired-limit-gib 16.5 --chat-template --milestones 100000
+```
+
+## Repository Structure
+
+```text
+mlx-flashkv/
+├── src/                  # Rust core (store, F_NOCACHE I/O, KV cache, FFI) & Metal C++ shim
+├── include/              # C ABI header (mflashkv_mac.h)
+├── python/               # Python ctypes bridge, MLX QSA adapter, tests & benchmarks
+├── .github/workflows/    # macOS Apple Silicon CI (Rust build/tests + Python bridge)
+├── BENCHMARKS.md         # Round-by-round ablations, 32K/100K/140K+ results & tuning notes
+├── CONTRIBUTING.md       # Build instructions and 24 GiB Mac benchmarking guidelines
+├── Cargo.toml            # Rust library & benchmark binary manifest
+└── pyproject.toml        # Python packaging metadata
+```
+
+## Acknowledgments & Prior Art
+
+- **MiniMax MFlashKV** for the split-phase NVMe KV-cache architecture that inspired this Apple Silicon + MLX implementation.
+- **Apple MLX**, **`mlx-vlm`**, and **`mlx-community`** for Unified Memory GPU kernels, Qwen4 sparse attention (`qwen4_exp`), and quantized checkpoints.
+
+## License
+
+[MIT](LICENSE)

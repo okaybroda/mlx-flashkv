@@ -1,0 +1,32 @@
+name: macOS Apple Silicon CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-and-bridge:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build native Metal + Rust library (release)
+        run: cargo build --release
+
+      - name: Run Rust test suite
+        run: cargo test --release
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install minimal Python bridge dependency
+        run: python3 -m pip install --upgrade pip numpy
+
+      - name: Verify Python ctypes bridge
+        run: python3 python/test_bridge.py

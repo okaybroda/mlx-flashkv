@@ -1,0 +1,12 @@
+/target/
+Cargo.lock.bak
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+*.mflashkv
+*_results.json
+.DS_Store

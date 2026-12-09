@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlx-flashkv"
+version = "0.1.0"
+description = "Zero-copy NVMe SSD KV-cache offloading engine for Apple Silicon & MLX (Rust + Metal Unified Memory)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+keywords = ["llm", "kv-cache", "mlx", "metal", "apple-silicon"]
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+mlx = [
+    "mlx>=0.24",
+    "mlx-vlm",
+]
+
+[project.urls]
+Homepage = "https://github.com/okaybroda/mlx-flashkv"
+Repository = "https://github.com/okaybroda/mlx-flashkv"
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+py-modules = ["mflashkv_mac", "mlx_qwen4_ssd"]

@@ -1,0 +1,29 @@
+[package]
+name = "mflashkv-mac"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+readme = "README.md"
+description = "Zero-copy NVMe SSD KV-cache offloading engine for Apple Silicon & MLX (Rust + Metal Unified Memory)"
+repository = "https://github.com/okaybroda/mlx-flashkv"
+homepage = "https://github.com/okaybroda/mlx-flashkv"
+keywords = ["llm", "kv-cache", "mlx", "metal", "apple-silicon"]
+categories = ["caching", "hardware-support"]
+
+[lib]
+name = "mflashkv_mac"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+
+[[bin]]
+name = "bench_writes"
+path = "src/bin/bench_writes.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+debug = 1
+codegen-units = 1
