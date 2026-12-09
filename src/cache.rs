@@ -35,6 +35,8 @@ pub struct LruCachePlanner {
     map: HashMap<u64, usize>,
     epoch: u64,
     eviction_count: u64,
+    b2s_ptr: *mut u32,
+    b2s_len: usize,
 }
 
 impl LruCachePlanner {
@@ -75,6 +77,59 @@ impl LruCachePlanner {
             map: HashMap::with_capacity(capacity_slots),
             epoch: 1,
             eviction_count: 0,
+            b2s_ptr: std::ptr::null_mut(),
+            b2s_len: 0,
+        }
+    }
+
+    #[inline]
+    fn b2s_set(&mut self, blk: u64, val: u32) {
+        if !self.b2s_ptr.is_null() && (blk as usize) < self.b2s_len {
+            unsafe {
+                *self.b2s_ptr.add(blk as usize) = val;
+            }
+        }
+    }
+
+    /// Attach an external zero-copy block_id -> pool_slot LUT (`u32::MAX` = absent).
+    /// Synchronizes current live entries immediately.
+    pub fn attach_block_to_slot(&mut self, ptr: *mut u32, len: usize) {
+        self.b2s_ptr = ptr;
+        self.b2s_len = if ptr.is_null() { 0 } else { len };
+        if !self.b2s_ptr.is_null() && self.b2s_len > 0 {
+            let slice = unsafe { std::slice::from_raw_parts_mut(self.b2s_ptr, self.b2s_len) };
+            slice.fill(u32::MAX);
+            for (&blk, &slot) in &self.map {
+                if (blk as usize) < self.b2s_len {
+                    slice[blk as usize] = slot as u32;
+                }
+            }
+        }
+    }
+
+    /// Publish newly loaded or warm-written `(block_id, slot)` mappings to `b2s`.
+    pub fn publish_b2s_entries(&mut self, entries: &[(u64, u32)]) {
+        if self.b2s_ptr.is_null() || self.b2s_len == 0 {
+            return;
+        }
+        for &(blk, slot) in entries {
+            if (blk as usize) < self.b2s_len {
+                unsafe {
+                    *self.b2s_ptr.add(blk as usize) = slot;
+                }
+            }
+        }
+    }
+
+    /// Remove freed blocks from the LRU map and invalidate their `b2s` entries.
+    pub fn invalidate_blocks(&mut self, block_ids: &[u64]) {
+        for &blk in block_ids {
+            if let Some(slot) = self.map.remove(&blk) {
+                self.nodes[slot].block_id = None;
+                self.nodes[slot].pinned_epoch = 0;
+                self.nodes[slot].writeback_pinned = false;
+            }
+            self.b2s_set(blk, u32::MAX);
         }
     }
 
@@ -143,6 +198,7 @@ impl LruCachePlanner {
                 self.unlink(cur);
                 if let Some(old_blk) = self.nodes[cur].block_id.take() {
                     self.map.remove(&old_blk);
+                    self.b2s_set(old_blk, u32::MAX);
                     self.eviction_count += 1;
                 }
                 return Some(cur);
@@ -238,5 +294,82 @@ impl LruCachePlanner {
             misses.push((blk, idx as u32));
         }
         misses
+    }
+
+    /// O(1) fast-path planner for `ensure_qsa_resident`: scans raw QSA block IDs
+    /// without sorting or hitting `HashMap` on `b2s` hits, returning `(misses, hits)`.
+    pub fn plan_ensure_raw_qsa(
+        &mut self,
+        raw_qsa_ids: &[i32],
+        layer_ssd_pages: &[u64],
+        qsa_per_page: usize,
+        max_misses_cap: usize,
+    ) -> Result<(Vec<(u64, u32)>, usize), &'static str> {
+        if qsa_per_page == 0 {
+            return Err("qsa_per_page must be > 0");
+        }
+        if raw_qsa_ids.is_empty() || layer_ssd_pages.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        self.epoch += 1;
+        let cur_epoch = self.epoch;
+        let protected_min_epoch = if self.capacity >= 256 {
+            cur_epoch.saturating_sub(2)
+        } else {
+            cur_epoch.saturating_sub(1)
+        };
+        let max_qsa = layer_ssd_pages
+            .len()
+            .checked_mul(qsa_per_page)
+            .ok_or("max_qsa overflow")?;
+
+        let mut misses: Vec<(u64, u32)> = Vec::new();
+        let mut hits = 0usize;
+        let has_b2s = !self.b2s_ptr.is_null() && self.b2s_len > 0;
+
+        for &q in raw_qsa_ids {
+            if q < 0 || (q as usize) >= max_qsa {
+                continue;
+            }
+            let gid = layer_ssd_pages[(q as usize) / qsa_per_page];
+
+            if has_b2s && (gid as usize) < self.b2s_len {
+                let s = unsafe { *self.b2s_ptr.add(gid as usize) };
+                if s != u32::MAX {
+                    let idx = s as usize;
+                    if self.nodes[idx].pinned_epoch != cur_epoch {
+                        self.unlink(idx);
+                        self.push_mru(idx);
+                        self.nodes[idx].pinned_epoch = cur_epoch;
+                        hits += 1;
+                    }
+                    continue;
+                }
+            }
+
+            if let Some(&idx) = self.map.get(&gid) {
+                if self.nodes[idx].pinned_epoch != cur_epoch {
+                    self.unlink(idx);
+                    self.push_mru(idx);
+                    self.nodes[idx].pinned_epoch = cur_epoch;
+                    hits += 1;
+                }
+                continue;
+            }
+
+            if misses.len() >= max_misses_cap {
+                return Err("all cache slots are pinned by active in-flight waves");
+            }
+            let idx = self
+                .claim_lru_slot(protected_min_epoch)
+                .ok_or("all cache slots are pinned by active in-flight waves")?;
+            self.nodes[idx].block_id = Some(gid);
+            self.nodes[idx].pinned_epoch = cur_epoch;
+            self.push_mru(idx);
+            self.map.insert(gid, idx);
+            misses.push((gid, idx as u32));
+        }
+
+        Ok((misses, hits))
     }
 }

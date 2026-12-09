@@ -366,6 +366,25 @@ Measured GPU `Device Utilization %` via 50 ms `ioreg -r -d 1 -c IOAccelerator` s
   2. **SSD-spill decode speedup (`128 MiB` pool, `~550K` evictions):** Under heavy SSD paging at `32,768` tokens, `plan_and_read_qsa_raw` + `ple_cache_rows=65536` + `async_prefetch=True` lifted steady decode to **`24.73 tok/s`** (`15.976 GiB` peak).
   3. **MTP vs. sparse 3B-active MoE trade-off:** Batched `attend_sparse_qsa_verify` verified all `32/32` greedy tokens identically across `8K`, `32K` SSD-spill, and `32K` GPU-direct, reaching up to `97%–99%` peak GPU utilization. However, on sparse MoE checkpoints (`35B-A3B`), verifying `L=4` draft tokens activates up to `4×` more unique experts per round (~`53 ms/round` vs `24 ms/token`), so prose prompts with `45.5%–72.0%` acceptance (`1.41–2.21` tok/round) run faster with single-token GPU-direct decode (`41.43 tok/s` vs `29.1 tok/s`), making MTP best reserved for high-acceptance structured generation.
 
+---
+
+## Round 10 — Dynamic GPU-Direct Page Table (`mlx_b2s`), O(1) `ensure_qsa_resident` & Overlapped QKV Decode (Intact VLM, `oQ2.5e-mtp`)
+
+Added zero-copy Rust-maintained global `block_id -> pool_slot` lookup (`attach_block_to_slot` / `mlx_block_to_slot`), O(1) unsorted `ensure_qsa_resident` residency checks without CPU-to-GPU slot uploads, async QKV/RoPE execution overlapped with Rust I/O (`overlap_arrays` + `mx.async_eval(selected_blocks)`), dynamic Metal kernels (`_qsa_pool_gather_dynamic_gpu_*` outputting `miss_mask`), and whole-token adaptive optimistic GPU-direct decoding (`Qwen4ExpLanguageModel.__call__` hook) with full `ArraysCache` + `MFlashSsdQsaCache.trim(1)` rollback protection.
+
+Measured on intact `Qwen4-35B-A3B-oQ2.5e-mtp` (`13.519 GiB` active, `32,768` tokens, `int8_fast`, `ple_cache_rows=65536`, `async_prefetch=True`, `max_new_tokens=64`, `mx.set_wired_limit=16.50 GiB`, 50 ms `ioreg` GPU sampling):
+
+| Hot Pool (`32,768`t) | Prefill Speed | Decode Overall / Steady / Tail-32 | GPU Util (Mean / P95 / Max) | Peak MLX Mem | Exact Match vs `512M` | Dynamic Gather Calls | SSD Hits / Misses / Evict |
+|---|---:|---:|---:|---:|---|---:|---:|
+| **`512 MiB`** (`0` evictions, static GPU-direct) | `510.2 tok/s` | `33.70` / `34.90` / **`40.79 tok/s`** | **`81.8%`** / **`95.0%`** / `95%` | **`15.601 GiB`** | Ref (`64/64`) | `0` (`630` static gd) | `646,980` / `0` / `0` |
+| **`256 MiB`** (moderate spill, `~210K` evict) | `483.7 tok/s` | `30.98` / **`31.38`** / **`31.45 tok/s`** | **`73.4%`** / `83.4%` / **`90%`** | `16.711 GiB` | **`True` (`64/64`)** | **`630`** (`100%` decode) | `621,502` / `206,150` / `210,276` |
+| **`128 MiB`** (heavy spill, `~557K` evict) | `463.8 tok/s` | `25.98` / **`26.30`** / `25.31 tok/s` | **`66.0%`** / `77.5%` / **`91%`** | **`16.340 GiB`** | **`True` (`64/64`)** | **`630`** (`100%` decode) | `282,657` / `544,995` / `557,313` |
+
+- **Takeaways:**
+  1. **Zero rollback waste (`optimistic_decode_rollbacks=0`):** At `32K` across `256M` (`210K` evictions) and `128M` (`557K` evictions), at least one QSA layer still misses per decode step, so the adaptive hook stayed cleanly in overlapped `ensure_qsa_resident` + dynamic zero-copy `mlx_b2s` Metal gather mode without wasting tokens on rollbacks.
+  2. **Sustained SSD-spill gains (`64/64` exact parity):** Under heavy `128 MiB` SSD spill (`320 MiB` KV), O(1) `ensure_qsa_resident`, overlapped QKV+I/O, and zero-upload `mlx_b2s` Metal kernels pushed 32K steady decode to **`26.30 tok/s`** (`66.0%` mean / `91%` max GPU), while a **`256 MiB`** hot pool reached **`31.45 tok/s`** (`73.4%` mean / `90%` max GPU) with zero token drift (`64/64` exact match vs `512M`).
+
+
 
 
 

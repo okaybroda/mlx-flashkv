@@ -120,6 +120,35 @@ def main() -> None:
                     assert struct.unpack("<Q", mv[:8])[0] == h_exp
                     assert struct.unpack("<Q", mv[BLOCK_BYTES - 8 :])[0] == t_exp
                 print("Phase 3 (prefetch_blocks + plan_and_read_qsa_raw) OK")
+
+            # 4. Verify attach_block_to_slot + ensure_qsa_resident + eviction invalidation
+            b2s_lut = np.full(1024, 0xFFFFFFFF, dtype=np.uint32)
+            with MFlashKvEngine(
+                db_path, block_bytes=BLOCK_BYTES, cache_slots=CACHE_SLOTS, max_disk_bytes=MAX_DISK_BYTES
+            ) as eng:
+                eng.attach_block_to_slot(int(b2s_lut.ctypes.data), int(b2s_lut.size))
+                pages_64 = np.asarray(block_ids, dtype=np.uint64)
+                # Ensure blocks 0..15 resident (16 misses)
+                eh1, em1 = eng.ensure_qsa_resident(
+                    np.arange(0, 64, 4, dtype=np.int32), pages_64, ssd_page_count=64, qsa_per_page=4
+                )
+                assert (eh1, em1) == (0, 16), f"expected (0, 16), got {(eh1, em1)}"
+                assert np.all(b2s_lut[:16] != 0xFFFFFFFF)
+                # Hit on 0..15 + miss on 16..47
+                eh2, em2 = eng.ensure_qsa_resident(
+                    np.arange(0, 48 * 4, 4, dtype=np.int32), pages_64, ssd_page_count=64, qsa_per_page=4
+                )
+                assert (eh2, em2) == (16, 32), f"expected (16, 32), got {(eh2, em2)}"
+                assert np.all(b2s_lut[:48] != 0xFFFFFFFF)
+                # Force evictions past CACHE_SLOTS=128 using Phase-2 allocated blocks 64..159 (one wave <=63)
+                eng.submit_reads(list(range(64, 120)))
+                eng.finish_reads()
+                eng.submit_reads(list(range(120, 170)))
+                eng.finish_reads()
+                assert eng.eviction_count() > 0
+                live_count = int(np.sum(b2s_lut != 0xFFFFFFFF))
+                assert live_count == CACHE_SLOTS, f"expected {CACHE_SLOTS} live b2s slots, got {live_count}"
+                print("Phase 4 (attach_block_to_slot + ensure_qsa_resident + eviction invalidation) OK")
     finally:
         if db_path.exists():
             db_path.unlink()

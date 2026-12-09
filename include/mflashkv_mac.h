@@ -112,6 +112,21 @@ int32_t mfk_engine_prefetch_blocks(
     uint32_t count,
     uint32_t* out_submitted);
 
+int32_t mfk_engine_attach_block_to_slot(
+    void* engine,
+    uint32_t* b2s_ptr,
+    uint32_t b2s_len);
+
+int32_t mfk_engine_ensure_qsa_resident(
+    void* engine,
+    const int32_t* raw_qsa_ids,
+    uint32_t raw_count,
+    const uint64_t* layer_ssd_pages,
+    uint32_t ssd_page_count,
+    uint32_t qsa_per_page,
+    uint32_t* out_hits,
+    uint32_t* out_misses);
+
 int32_t mfk_engine_submit_writes(
     void* engine,
     const uint64_t* block_ids,

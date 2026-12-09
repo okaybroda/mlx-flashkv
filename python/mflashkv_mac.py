@@ -182,6 +182,25 @@ def _bind_lib(lib: ctypes.CDLL) -> None:
     ]
     lib.mfk_engine_prefetch_blocks.restype = ctypes.c_int32
 
+    lib.mfk_engine_attach_block_to_slot.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    lib.mfk_engine_attach_block_to_slot.restype = ctypes.c_int32
+
+    lib.mfk_engine_ensure_qsa_resident.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.mfk_engine_ensure_qsa_resident.restype = ctypes.c_int32
+
     lib.mfk_engine_submit_writes.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_uint64),
@@ -556,6 +575,45 @@ class MFlashKvEngine:
         if rc != 0:
             raise RuntimeError(f"prefetch_blocks failed with code {rc}")
         return int(submitted.value)
+
+    def attach_block_to_slot(self, b2s_ptr: int, b2s_len: int) -> None:
+        """Attach an external zero-copy block_id -> pool_slot uint32 LUT (`0xFFFFFFFF` = absent)."""
+        self._require_open()
+        rc = self._lib.mfk_engine_attach_block_to_slot(
+            self._handle,
+            ctypes.c_void_p(int(b2s_ptr)),
+            ctypes.c_uint32(int(b2s_len)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"attach_block_to_slot failed with code {rc}")
+
+    def ensure_qsa_resident(
+        self,
+        raw_qsa_i32,
+        ssd_pages_u64,
+        ssd_page_count: int,
+        qsa_per_page: int,
+    ) -> tuple[int, int]:
+        """Ensure QSA-selected blocks are resident in the hot pool using O(1) b2s lookup."""
+        self._require_open()
+        raw_count = int(raw_qsa_i32.size)
+        if raw_count == 0 or ssd_page_count == 0:
+            return 0, 0
+        hits = ctypes.c_uint32(0)
+        misses = ctypes.c_uint32(0)
+        rc = self._lib.mfk_engine_ensure_qsa_resident(
+            self._handle,
+            ctypes.c_void_p(int(raw_qsa_i32.ctypes.data)),
+            ctypes.c_uint32(raw_count),
+            ctypes.c_void_p(int(ssd_pages_u64.ctypes.data)),
+            ctypes.c_uint32(int(ssd_page_count)),
+            ctypes.c_uint32(int(qsa_per_page)),
+            ctypes.byref(hits),
+            ctypes.byref(misses),
+        )
+        if rc != 0:
+            raise RuntimeError(f"ensure_qsa_resident failed with code {rc}")
+        return int(hits.value), int(misses.value)
 
     def write_blocks_warm(self, block_ids_u64, buffer_addr: int, out_slots_u32) -> None:
         """Write blocks to SSD AND populate the hot LRU pool immediately."""

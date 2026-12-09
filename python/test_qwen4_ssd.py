@@ -1018,6 +1018,127 @@ def test_batched_sparse_verify_parity() -> None:
     print("[PASS] test_batched_sparse_verify_parity (L=4 page-crossing, bf16 bit-exact & int8, gd True/False)")
 
 
+def test_dynamic_gpu_direct_and_b2s_eviction() -> None:
+    rng = np.random.default_rng(909)
+    scale = HEAD_DIM**-0.5
+
+    for qbits in (16, 8):
+        if os.path.exists(STORE_PATH):
+            os.remove(STORE_PATH)
+        # 256-slot pool; append >256 pages across 2 layers to force evictions cleanly
+        engine = open_mlx_zero_copy_engine(
+            STORE_PATH,
+            block_bytes=BLOCK_BYTES,
+            cache_slots=256,
+            max_disk_bytes=128 * 1024 * 1024,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=qbits,
+        )
+        try:
+            assert getattr(engine, "mlx_block_to_slot", None) is not None
+            ssd0 = MFlashSsdQsaCache(
+                engine=engine,
+                layer_idx=0,
+                num_kv_heads=NUM_KV_HEADS,
+                head_dim=HEAD_DIM,
+                quant_bits=qbits,
+                warm_writes=True,
+                gpu_direct_hit=True,
+                async_prefetch=True,
+            )
+            ssd1 = MFlashSsdQsaCache(
+                engine=engine,
+                layer_idx=1,
+                num_kv_heads=NUM_KV_HEADS,
+                head_dim=HEAD_DIM,
+                quant_bits=qbits,
+                warm_writes=True,
+                gpu_direct_hit=True,
+                async_prefetch=True,
+            )
+            ssd0._next_qsa_cache = ssd1
+            ssd1._next_qsa_cache = ssd0
+            ref0 = QSAKVCache()
+
+            # Allocate 180 pages (~1440 tok bf16 / ~2880 tok int8) + tail residue per layer = 360 pages > 256 slots
+            n_toks = 180 * ssd0.tokens_per_page + 5
+            k0, v0 = make_kv(rng, n_toks)
+            k1, v1 = make_kv(rng, n_toks)
+            rk0, rv0 = ref0.update_and_fetch(k0, v0)
+            ssd0.append_kv(k0, v0)
+            ssd1.append_kv(k1, v1)
+            assert engine.eviction_count() > 0
+
+            # (b) Verify _fetch_sparse_qsa_dynamic_gpu miss_mask marks evicted ssd0 blocks as 1
+            # and resident blocks as 0
+            b2s_np = np.array(engine.mlx_block_to_slot, copy=False)
+            evicted_qsa = [
+                i * ssd0.qsa_per_page
+                for i, gid in enumerate(ssd0.ssd_pages)
+                if b2s_np[gid] == 0xFFFFFFFF
+            ]
+            resident_qsa = [
+                i * ssd0.qsa_per_page
+                for i, gid in enumerate(ssd0.ssd_pages)
+                if b2s_np[gid] != 0xFFFFFFFF
+            ]
+            assert evicted_qsa and resident_qsa, "expected mix of evicted and resident blocks on layer 0"
+            probe_picks = mx.array([[[evicted_qsa[0], resident_qsa[0]]]], dtype=mx.int32)
+            _pk, _pv, miss_mask = ssd0._fetch_sparse_qsa_dynamic_gpu(probe_picks)
+            mx.eval(miss_mask)
+            assert miss_mask.tolist() == [1, 0], f"unexpected miss_mask={miss_mask.tolist()}"
+
+            # (a) fetch_sparse_qsa_decode under eviction uses dynamic path (ensure_qsa_resident + dynamic Metal gather)
+            n_comp_qsa = n_toks // QSA_BLOCK_TOKENS
+            picks = np.sort(rng.choice(n_comp_qsa, size=32, replace=False)).astype(np.int32)
+            sel_mx = mx.array(picks.reshape(1, 1, 32), dtype=mx.int32)
+            sk, sv = ssd0.fetch_sparse_qsa_decode(sel_mx)
+            assert ssd0.dynamic_gpu_gather_calls == 1
+            assert ssd0.gpu_direct_decode_calls == 0
+
+            toks: list[int] = []
+            for qb in picks.tolist():
+                toks.extend(range(qb * QSA_BLOCK_TOKENS, (qb + 1) * QSA_BLOCK_TOKENS))
+            rem = n_toks % QSA_BLOCK_TOKENS
+            if rem > 0:
+                toks.extend(range(n_toks - rem, n_toks))
+            exp_idx = mx.array(toks, dtype=mx.int32)
+
+            if qbits == 16:
+                assert_kv_equal(rk0[:, :, exp_idx, :], rv0[:, :, exp_idx, :], sk, sv, "dynamic bf16")
+            else:
+                q = mx.array(rng.normal(0.0, 0.5, size=(1, 16, 1, HEAD_DIM)).astype(np.float32)).astype(
+                    mx.bfloat16
+                )
+                out_ssd = mx.fast.scaled_dot_product_attention(q, sk, sv, scale=scale, mask=None)
+                mask_bool = np.zeros((1, 1, 1, n_toks), dtype=bool)
+                mask_bool[0, 0, 0, toks] = True
+                out_ref = mx.fast.scaled_dot_product_attention(
+                    q, rk0, rv0, scale=scale, mask=mx.array(mask_bool)
+                )
+                mx.eval(out_ssd, out_ref)
+                diff = float(mx.max(mx.abs(out_ssd.astype(mx.float32) - out_ref.astype(mx.float32))).item())
+                assert diff < 0.05, f"dynamic int8 SDPA diff={diff}"
+
+            # (c) trim() across SSD pages invalidates freed blocks in mlx_block_to_slot
+            # and truncates _scales_mx + _ssd_pages_mx
+            pre_pages = len(ssd0.ssd_pages)
+            trim_tokens = 2 * ssd0.tokens_per_page + 5
+            freed_gids = list(ssd0.ssd_pages[-2:])
+            ssd0.trim(trim_tokens)
+            assert len(ssd0.ssd_pages) == pre_pages - 2
+            assert ssd0._ssd_pages_mx is not None and int(ssd0._ssd_pages_mx.shape[0]) == pre_pages - 2
+            if qbits == 8:
+                assert ssd0._scales_mx is not None and int(ssd0._scales_mx.shape[0]) == pre_pages - 2
+            b2s_after = np.array(engine.mlx_block_to_slot, copy=False)
+            for gid in freed_gids:
+                assert b2s_after[gid] == 0xFFFFFFFF, f"freed gid {gid} still present in mlx_block_to_slot"
+        finally:
+            engine.close()
+    print("[PASS] test_dynamic_gpu_direct_and_b2s_eviction (miss_mask, bf16/int8 parity, trim b2s invalidation)")
+
+
 if __name__ == "__main__":
     try:
         for zc in [False, True]:
@@ -1034,6 +1155,7 @@ if __name__ == "__main__":
         test_int8_ssd_quantization()
         test_raw_planner_ring_state_and_async_prefetch()
         test_batched_sparse_verify_parity()
+        test_dynamic_gpu_direct_and_b2s_eviction()
         print("ALL QWEN4 SSD UNIT TESTS PASSED")
     finally:
         if os.path.exists(STORE_PATH):

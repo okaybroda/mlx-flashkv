@@ -307,6 +307,7 @@ pub struct MacKvEngine {
     pub writer: BackgroundWritePool,
     pending_reqs: Vec<ReadReq>,
     pending_token: Option<SpinPoolToken>,
+    pending_b2s_publish: Vec<(u64, u32)>,
     pending_writes: Vec<WriteReq>,
     pending_write_token: Option<WritePoolToken>,
     pending_write_slots: Vec<u32>,
@@ -421,6 +422,7 @@ impl MacKvEngine {
             writer,
             pending_reqs: Vec::with_capacity(256),
             pending_token: None,
+            pending_b2s_publish: Vec::with_capacity(256),
             pending_writes: Vec::with_capacity(256),
             pending_write_token: None,
             pending_write_slots: Vec::with_capacity(256),
@@ -471,7 +473,17 @@ impl MacKvEngine {
         if self.pending_token.is_some() {
             let _ = self.finish_reads();
         }
+        self.planner.invalidate_blocks(block_ids);
         self.store.free_blocks(block_ids);
+    }
+
+    pub fn attach_block_to_slot(&mut self, ptr: *mut u32, len: usize) -> Result<(), String> {
+        if self.pending_token.is_some() {
+            self.finish_reads()
+                .map_err(|e| format!("draining reads before attach_block_to_slot failed: errno {e}"))?;
+        }
+        self.planner.attach_block_to_slot(ptr, len);
+        Ok(())
     }
 
     pub fn plan_and_submit_reads(
@@ -501,12 +513,14 @@ impl MacKvEngine {
             }
         }
         self.pending_reqs.clear();
+        self.pending_b2s_publish.clear();
         for &(block_id, slot) in &plan.misses {
             self.pending_reqs.push(ReadReq {
                 block_id,
                 dst_ptr: self.slot_ptr(slot),
                 dst_offset: self.slot_offset(slot),
             });
+            self.pending_b2s_publish.push((block_id, slot));
         }
         if !self.pending_reqs.is_empty() {
             let tok = self.reader.submit_async(&self.pending_reqs, self.block_bytes);
@@ -518,8 +532,13 @@ impl MacKvEngine {
     }
 
     pub fn finish_reads(&mut self) -> Result<(), i32> {
+        let entries = std::mem::take(&mut self.pending_b2s_publish);
         if let Some(tok) = self.pending_token.take() {
-            self.reader.finish(tok)
+            let res = self.reader.finish(tok);
+            if res.is_ok() && !entries.is_empty() {
+                self.planner.publish_b2s_entries(&entries);
+            }
+            res
         } else {
             Ok(())
         }
@@ -626,10 +645,12 @@ impl MacKvEngine {
         }
         let chunk_cap = self.single_wave_cap();
         let mut pos = 0usize;
+        let mut wave_entries: Vec<(u64, u32)> = Vec::with_capacity(chunk_cap);
         while pos < block_ids.len() {
             let end = (pos + chunk_cap).min(block_ids.len());
             let sub_ids = &block_ids[pos..end];
             let plan = self.planner.plan_layer(sub_ids).map_err(|e| e.to_string())?;
+            wave_entries.clear();
             for (j, op) in plan.ops.iter().enumerate() {
                 let slot = match *op {
                     CacheOp::Hit { slot } | CacheOp::Fetch { slot, .. } => slot,
@@ -639,7 +660,9 @@ impl MacKvEngine {
                     std::ptr::copy_nonoverlapping(src, self.slot_ptr(slot), self.block_bytes);
                 }
                 out_slots[pos + j] = slot;
+                wave_entries.push((sub_ids[j], slot));
             }
+            self.planner.publish_b2s_entries(&wave_entries);
             pos = end;
         }
         self.write_blocks_from_ptr(block_ids, src_ptr)
@@ -1055,16 +1078,57 @@ impl MacKvEngine {
             return Ok(0);
         }
         self.pending_reqs.clear();
+        self.pending_b2s_publish.clear();
         for &(block_id, slot) in &misses {
             self.pending_reqs.push(ReadReq {
                 block_id,
                 dst_ptr: self.slot_ptr(slot),
                 dst_offset: self.slot_offset(slot),
             });
+            self.pending_b2s_publish.push((block_id, slot));
         }
         let tok = self.reader.submit_async(&self.pending_reqs, self.block_bytes);
         self.pending_token = Some(tok);
         Ok(misses.len())
+    }
+
+    /// Ensure all QSA blocks referenced by `raw_qsa_ids` are resident in the
+    /// hot pool and published in `b2s`, fetching misses via O(1) Rust planning.
+    pub fn ensure_qsa_resident(
+        &mut self,
+        raw_qsa_ids: &[i32],
+        layer_ssd_pages: &[u64],
+        qsa_per_page: usize,
+    ) -> Result<(usize, usize), String> {
+        if self.pending_token.is_some() {
+            self.finish_reads()
+                .map_err(|e| format!("draining previous read before ensure_qsa_resident failed: errno {e}"))?;
+        }
+        let wave_cap = self.single_wave_cap();
+        let (misses, hits) = self
+            .planner
+            .plan_ensure_raw_qsa(raw_qsa_ids, layer_ssd_pages, qsa_per_page, wave_cap)
+            .map_err(|e| e.to_string())?;
+        self.total_hits += hits as u64;
+        self.total_misses += misses.len() as u64;
+        let miss_count = misses.len();
+        if miss_count > 0 {
+            self.pending_reqs.clear();
+            self.pending_b2s_publish.clear();
+            for &(block_id, slot) in &misses {
+                self.pending_reqs.push(ReadReq {
+                    block_id,
+                    dst_ptr: self.slot_ptr(slot),
+                    dst_offset: self.slot_offset(slot),
+                });
+                self.pending_b2s_publish.push((block_id, slot));
+            }
+            let tok = self.reader.submit_async(&self.pending_reqs, self.block_bytes);
+            self.pending_token = Some(tok);
+            self.finish_reads()
+                .map_err(|e| format!("finish_reads in ensure_qsa_resident failed with errno {e}"))?;
+        }
+        Ok((hits, miss_count))
     }
 
     pub fn stats(&self) -> MfkEngineStats {
@@ -1779,6 +1843,52 @@ mod tests {
         let (pf_hits, pf_misses) = eng_pf.plan_and_read_page_slots(&pf_ids, &mut pf_slots).unwrap();
         assert_eq!((pf_hits, pf_misses), (4, 0));
 
+        // 4. Test block_to_slot attachment, warm write publish, ensure_qsa_resident, eviction & free invalidation.
+        let mut eng_b2s = MacKvEngine::open(dir.join("b2s.mflashkv"), 16384, 10, max_bytes).unwrap();
+        let mut b2s_lut = vec![u32::MAX; 32];
+        eng_b2s
+            .attach_block_to_slot(b2s_lut.as_mut_ptr(), b2s_lut.len())
+            .unwrap();
+        let b_ids = eng_b2s.alloc_blocks(12).unwrap();
+        let b_buf = vec![0x5Au8; 12 * 16384];
+        eng_b2s.write_blocks_from_ptr(&b_ids, b_buf.as_ptr()).unwrap();
+        // Warm write 4 blocks -> immediately populated in b2s_lut (epoch=2)
+        let mut w_slots = [0u32; 4];
+        eng_b2s
+            .write_blocks_warm(&b_ids[..4], b_buf.as_ptr(), &mut w_slots)
+            .unwrap();
+        for i in 0..4 {
+            assert_eq!(b2s_lut[b_ids[i] as usize], w_slots[i]);
+        }
+        // Async prefetch stays absent in b2s until finish_reads
+        let pf_sub = eng_b2s.prefetch_blocks(&b_ids[4..6]).unwrap();
+        assert_eq!(pf_sub, 2);
+        assert_eq!(b2s_lut[b_ids[4] as usize], u32::MAX);
+        eng_b2s.finish_reads().unwrap();
+        assert_ne!(b2s_lut[b_ids[4] as usize], u32::MAX);
+        assert_ne!(b2s_lut[b_ids[5] as usize], u32::MAX);
+        // ensure_qsa_resident hits warm/prefetched blocks (3 hits) and loads cold blocks 6..9 (4 misses)
+        let req_qsa = [0i32, 16, 20, 24, 28, 32, 36, -1, 999];
+        let (eh, em) = eng_b2s.ensure_qsa_resident(&req_qsa, &b_ids, 4).unwrap();
+        assert_eq!((eh, em), (3, 4));
+        for idx in [0usize, 4, 5, 6, 7, 8, 9] {
+            assert_ne!(b2s_lut[b_ids[idx] as usize], u32::MAX);
+        }
+        // Advance epoch and trigger evictions with blocks 10..11 in the 10-slot pool
+        let (eh_tick, em_tick) = eng_b2s.ensure_qsa_resident(&[0i32], &b_ids, 4).unwrap();
+        assert_eq!((eh_tick, em_tick), (1, 0));
+        let req_ev = [40i32, 44];
+        let (_eh2, em2) = eng_b2s.ensure_qsa_resident(&req_ev, &b_ids, 4).unwrap();
+        assert_eq!(em2, 2);
+        assert!(eng_b2s.eviction_count() >= 2);
+        let resident_cnt = b_ids.iter().filter(|&&id| b2s_lut[id as usize] != u32::MAX).count();
+        assert_eq!(resident_cnt, 10, "expected exact 10 resident entries, got {resident_cnt}");
+        // Freeing blocks invalidates their b2s slots
+        eng_b2s.free_blocks(&b_ids[10..12]);
+        assert_eq!(b2s_lut[b_ids[10] as usize], u32::MAX);
+        assert_eq!(b2s_lut[b_ids[11] as usize], u32::MAX);
+
+        drop(eng_b2s);
         drop(eng_pf);
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);

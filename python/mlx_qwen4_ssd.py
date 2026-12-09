@@ -20,6 +20,7 @@ from mflashkv_mac import MFlashKvEngine
 from mlx_vlm.models.cache import ArraysCache, _BaseCache, create_attention_mask
 from mlx_vlm.models.qwen3_5.language import apply_multimodal_rotary_pos_emb
 from mlx_vlm.models.qwen4_exp.language import (
+    LanguageModel as Qwen4ExpLanguageModel,
     Qwen4ExpAttention,
     Qwen4ExpBatchInvariantForward,
     Qwen4ExpModel,
@@ -527,6 +528,168 @@ def _qsa_pool_gather_direct_gpu_i8_kernel():
     )
 
 
+@lru_cache(maxsize=None)
+def _qsa_pool_gather_dynamic_gpu_bf16_kernel():
+    # Dynamic GPU-direct gather using Rust-maintained global block_to_slot LUT
+    src = r"""
+        uint vec_d = thread_position_in_grid.x;
+        uint bi    = thread_position_in_grid.y;
+        uint ht    = thread_position_in_grid.z;
+        uint k_cnt = threads_per_grid.y;
+        uint h     = ht >> 2;
+        uint tok   = ht & 3;
+
+        int qb = selected_blocks[bi];
+        int n_ssd_qsa  = limits[0];
+        int n_comp_qsa = limits[1];
+        uint b2s_len   = uint(limits[2]);
+        uint out_off   = ((h * k_cnt + bi) * 4 + tok) * VEC_D + vec_d;
+
+        device uint4* ok4 = (device uint4*)out_k;
+        device uint4* ov4 = (device uint4*)out_v;
+
+        uint is_miss = 0u;
+        if (qb >= 0 && qb < n_ssd_qsa) {
+            uint pid      = uint(qb) >> 1;
+            uint half_idx = uint(qb) & 1;
+            uint gid      = layer_gids[pid];
+            uint slot     = (gid < b2s_len) ? block_to_slot[gid] : 0xFFFFFFFFu;
+            if (slot == 0xFFFFFFFFu) {
+                is_miss = 1u;
+                ok4[out_off] = uint4(0);
+                ov4[out_off] = uint4(0);
+            } else {
+                const device uint4* p4 = (const device uint4*)pool;
+                constexpr uint kv_stride = NUM_KV_HEADS * 8 * VEC_D;
+                uint in_off = slot * (2 * kv_stride)
+                            + h * (8 * VEC_D)
+                            + half_idx * (4 * VEC_D)
+                            + tok * VEC_D
+                            + vec_d;
+                ok4[out_off] = p4[in_off];
+                ov4[out_off] = p4[in_off + kv_stride];
+            }
+        } else if (qb >= n_ssd_qsa && qb < n_comp_qsa) {
+            uint t_tok = uint(qb - n_ssd_qsa) * 4 + tok;
+            const device uint4* tk4 = (const device uint4*)tail_k_pad;
+            const device uint4* tv4 = (const device uint4*)tail_v_pad;
+            uint toff = (h * 8 + t_tok) * VEC_D + vec_d;
+            ok4[out_off] = tk4[toff];
+            ov4[out_off] = tv4[toff];
+        } else {
+            ok4[out_off] = uint4(0);
+            ov4[out_off] = uint4(0);
+        }
+        if (vec_d == 0 && ht == 0) {
+            miss_mask[bi] = uchar(is_miss);
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="qsa_pool_gather_dynamic_gpu_bf16",
+        input_names=[
+            "pool",
+            "layer_gids",
+            "block_to_slot",
+            "selected_blocks",
+            "tail_k_pad",
+            "tail_v_pad",
+            "limits",
+        ],
+        output_names=["out_k", "out_v", "miss_mask"],
+        source=src,
+    )
+
+
+@lru_cache(maxsize=None)
+def _qsa_pool_gather_dynamic_gpu_i8_kernel():
+    # Dynamic GPU-direct dequant-gather for int8 pool using global block_to_slot LUT
+    src = r"""
+        uint vec_d = thread_position_in_grid.x;
+        uint bi    = thread_position_in_grid.y;
+        uint ht    = thread_position_in_grid.z;
+        uint k_cnt = threads_per_grid.y;
+        uint h     = ht >> 2;
+        uint tok   = ht & 3;
+
+        int qb = selected_blocks[bi];
+        int n_ssd_qsa  = limits[0];
+        int n_comp_qsa = limits[1];
+        uint b2s_len   = uint(limits[2]);
+        uint out_base  = (((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d) * 8;
+
+        uint is_miss = 0u;
+        if (qb >= 0 && qb < n_ssd_qsa) {
+            uint pid  = uint(qb) >> 2;
+            uint qtr  = uint(qb) & 3;
+            uint gid  = layer_gids[pid];
+            uint slot = (gid < b2s_len) ? block_to_slot[gid] : 0xFFFFFFFFu;
+            if (slot == 0xFFFFFFFFu) {
+                is_miss = 1u;
+                device uint4* ok4 = (device uint4*)out_k;
+                device uint4* ov4 = (device uint4*)out_v;
+                uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+                ok4[o4] = uint4(0);
+                ov4[o4] = uint4(0);
+            } else {
+                const device uint2* p2 = (const device uint2*)pool;
+                constexpr uint kv_stride2 = NUM_KV_HEADS * 16 * VEC_D8;
+                uint in_off = slot * (2 * kv_stride2)
+                            + h * (16 * VEC_D8)
+                            + qtr * (4 * VEC_D8)
+                            + tok * VEC_D8
+                            + vec_d;
+                uint s_base = (pid * (2 * NUM_KV_HEADS) + h) * 16 + qtr * 4 + tok;
+                float sk = float(scales[s_base]);
+                float sv = float(scales[s_base + NUM_KV_HEADS * 16]);
+                uint2 rk = p2[in_off];
+                uint2 rv = p2[in_off + kv_stride2];
+                char4 k0 = as_type<char4>(rk.x), k1 = as_type<char4>(rk.y);
+                char4 v0 = as_type<char4>(rv.x), v1 = as_type<char4>(rv.y);
+                for (int j = 0; j < 4; ++j) {
+                    out_k[out_base + j]     = static_cast<T_OUT>(float(k0[j]) * sk);
+                    out_k[out_base + 4 + j] = static_cast<T_OUT>(float(k1[j]) * sk);
+                    out_v[out_base + j]     = static_cast<T_OUT>(float(v0[j]) * sv);
+                    out_v[out_base + 4 + j] = static_cast<T_OUT>(float(v1[j]) * sv);
+                }
+            }
+        } else if (qb >= n_ssd_qsa && qb < n_comp_qsa) {
+            uint t_tok = uint(qb - n_ssd_qsa) * 4 + tok;
+            const device uint4* tk4 = (const device uint4*)tail_k_pad;
+            const device uint4* tv4 = (const device uint4*)tail_v_pad;
+            device uint4* ok4 = (device uint4*)out_k;
+            device uint4* ov4 = (device uint4*)out_v;
+            uint toff = (h * 16 + t_tok) * VEC_D8 + vec_d;
+            uint o4   = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+            ok4[o4] = tk4[toff];
+            ov4[o4] = tv4[toff];
+        } else {
+            device uint4* ok4 = (device uint4*)out_k;
+            device uint4* ov4 = (device uint4*)out_v;
+            uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+            ok4[o4] = uint4(0);
+            ov4[o4] = uint4(0);
+        }
+        if (vec_d == 0 && ht == 0) {
+            miss_mask[bi] = uchar(is_miss);
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="qsa_pool_gather_dynamic_gpu_i8",
+        input_names=[
+            "pool",
+            "scales",
+            "layer_gids",
+            "block_to_slot",
+            "selected_blocks",
+            "tail_k_pad",
+            "tail_v_pad",
+            "limits",
+        ],
+        output_names=["out_k", "out_v", "miss_mask"],
+        source=src,
+    )
+
+
 @dataclass
 class MFlashSsdConfig:
     """Validated runtime configuration for MFlashKV-Mac SSD QSA KV offloading."""
@@ -677,6 +840,25 @@ def open_mlx_zero_copy_engine(
     engine._pending_gpu_gather = None
     engine._pending_gpu_gather_ring = [None, None]
     engine._gather_ring_idx = 0
+
+    max_cap = int(engine.stats()["max_capacity_blocks"])
+    max_b2s = max(1, min(max_cap, 524288))
+    b2s_arr = mx.full((max_b2s,), 0xFFFFFFFF, dtype=mx.uint32)
+    mx.eval(b2s_arr)
+    b2s_mv = memoryview(b2s_arr)
+    b2s_np = np.asarray(b2s_mv)
+    if b2s_mv.readonly or not b2s_np.flags["C_CONTIGUOUS"]:
+        raise RuntimeError("MLX b2s buffer is not writable/C-contiguous")
+    engine.attach_block_to_slot(int(b2s_np.ctypes.data), int(max_b2s))
+    engine.mlx_block_to_slot = b2s_arr
+    engine._b2s_owner = (b2s_arr, b2s_mv, b2s_np)
+    engine._b2s_len = max_b2s
+    engine._in_optimistic_pass = False
+    engine._optimistic_ready = False
+    engine._optimistic_miss_flags = []
+    engine._step_ssd_misses = 0
+    engine.optimistic_decode_hits = 0
+    engine.optimistic_decode_rollbacks = 0
     return engine
 
 
@@ -764,6 +946,18 @@ class MFlashSsdQsaCache(_BaseCache):
         self.sparse_prefill_calls: int = 0
         self.dense_calls: int = 0
         self.gpu_direct_decode_calls: int = 0
+        self.dynamic_gpu_gather_calls: int = 0
+        self._ssd_pages_mx: Optional[mx.array] = None
+        self._max_ssd_gid: int = -1
+
+    def _refresh_ssd_pages_mx(self) -> None:
+        if self._ssd_page_count > 0:
+            view = self._ssd_pages_buf[: self._ssd_page_count]
+            self._ssd_pages_mx = mx.array(view, dtype=mx.uint32)
+            self._max_ssd_gid = int(view.max())
+        else:
+            self._ssd_pages_mx = None
+            self._max_ssd_gid = -1
 
     def _sync_pages_buf_append(self, new_blk_ids: list[int]) -> None:
         self.ssd_pages.extend(new_blk_ids)
@@ -776,6 +970,7 @@ class MFlashSsdQsaCache(_BaseCache):
             self._ssd_pages_buf = grown
         self._ssd_pages_buf[self._ssd_page_count : need] = new_blk_ids
         self._ssd_page_count = need
+        self._refresh_ssd_pages_mx()
 
     def _sync_pages_buf_truncate(self, keep_pages: int) -> None:
         self.ssd_pages = self.ssd_pages[:keep_pages]
@@ -787,6 +982,7 @@ class MFlashSsdQsaCache(_BaseCache):
             self._page_to_slot_mx = (
                 mx.array(self._page_to_slot_list, dtype=mx.uint32) if keep_pages > 0 else None
             )
+        self._refresh_ssd_pages_mx()
 
     def _sync_pages_buf_set(self, pages: list[int]) -> None:
         self.ssd_pages = list(pages)
@@ -798,6 +994,7 @@ class MFlashSsdQsaCache(_BaseCache):
         self._ssd_page_count = n
         self._page_to_slot_list = []
         self._page_to_slot_mx = None
+        self._refresh_ssd_pages_mx()
 
     def _drain_pending_gpu_gather(self, drain_all: bool = False) -> None:
         ring = getattr(self.engine, "_pending_gpu_gather_ring", None)
@@ -1427,17 +1624,145 @@ class MFlashSsdQsaCache(_BaseCache):
             )
         return ok, ov
 
-    def fetch_sparse_qsa_decode(self, selected_qsa_blocks: mx.array) -> tuple[mx.array, mx.array]:
+    def _can_use_dynamic_gpu_direct(self) -> bool:
+        pool = self._pool_bf16_or_i8()
+        b2s = getattr(self.engine, "mlx_block_to_slot", None)
+        b2s_len = int(getattr(self.engine, "_b2s_len", 0))
+        return (
+            self.gpu_direct_hit
+            and self._ssd_page_count > 0
+            and self._ssd_pages_mx is not None
+            and self.head_dim % 8 == 0
+            and pool is not None
+            and b2s is not None
+            and self._max_ssd_gid < b2s_len
+        )
+
+    def _fetch_sparse_qsa_dynamic_gpu(
+        self, selected_qsa_blocks: mx.array, *, record_ring: bool = False
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        pool = self._pool_bf16_or_i8()
+        b2s = self.engine.mlx_block_to_slot
+        b2s_len = int(self.engine._b2s_len)
+        assert pool is not None and self._ssd_pages_mx is not None and b2s is not None
+
+        sb = mx.contiguous(selected_qsa_blocks[0, 0].astype(mx.int32))
+        topk = int(sb.shape[0])
+        n_ssd_qsa = self._ssd_page_count * self.qsa_per_page
+        n_comp_qsa = self.offset // QSA_BLOCK_TOKENS
+
+        if self.tail_k is not None:
+            t_pad = self.tokens_per_page - int(self.tail_k.shape[2])
+            tk_pad = mx.pad(self.tail_k, [(0, 0), (0, 0), (0, t_pad), (0, 0)])
+            tv_pad = mx.pad(self.tail_v, [(0, 0), (0, 0), (0, t_pad), (0, 0)])
+        else:
+            tk_pad = mx.zeros(
+                (1, self.num_kv_heads, self.tokens_per_page, self.head_dim), dtype=mx.bfloat16
+            )
+            tv_pad = tk_pad
+
+        limits = mx.array([n_ssd_qsa, n_comp_qsa, b2s_len], dtype=mx.int32)
+        vec_d = self.head_dim // 8
+        if self.quant_bits == 16:
+            ok, ov, miss_mask = _qsa_pool_gather_dynamic_gpu_bf16_kernel()(
+                inputs=[pool, self._ssd_pages_mx, b2s, sb, tk_pad, tv_pad, limits],
+                template=[("NUM_KV_HEADS", self.num_kv_heads), ("VEC_D", vec_d)],
+                grid=(vec_d, topk, self.num_kv_heads * QSA_BLOCK_TOKENS),
+                threadgroup=(vec_d, 1, 1),
+                output_shapes=[
+                    (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
+                    (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
+                    (topk,),
+                ],
+                output_dtypes=[mx.bfloat16, mx.bfloat16, mx.uint8],
+            )
+        else:
+            assert self._scales_mx is not None
+            ok, ov, miss_mask = _qsa_pool_gather_dynamic_gpu_i8_kernel()(
+                inputs=[pool, self._scales_mx, self._ssd_pages_mx, b2s, sb, tk_pad, tv_pad, limits],
+                template=[
+                    ("T_OUT", mx.bfloat16),
+                    ("NUM_KV_HEADS", self.num_kv_heads),
+                    ("VEC_D8", vec_d),
+                ],
+                grid=(vec_d, topk, self.num_kv_heads * QSA_BLOCK_TOKENS),
+                threadgroup=(vec_d, 1, 1),
+                output_shapes=[
+                    (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
+                    (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
+                    (topk,),
+                ],
+                output_dtypes=[mx.bfloat16, mx.bfloat16, mx.uint8],
+            )
+        if record_ring:
+            self._record_gpu_gather(ok, ov)
+        else:
+            self.engine._pending_gpu_gather = (ok, ov)
+
+        rem = self.offset % QSA_BLOCK_TOKENS
+        if rem > 0 and self.tail_k is not None:
+            rem_start = (self.tail_k.shape[2] // QSA_BLOCK_TOKENS) * QSA_BLOCK_TOKENS
+            return (
+                mx.concatenate([ok, self.tail_k[:, :, rem_start:, :]], axis=2),
+                mx.concatenate([ov, self.tail_v[:, :, rem_start:, :]], axis=2),
+                miss_mask,
+            )
+        return ok, ov, miss_mask
+
+    def fetch_sparse_qsa_decode(
+        self,
+        selected_qsa_blocks: mx.array,
+        *,
+        overlap_arrays: Optional[tuple[mx.array, ...]] = None,
+    ) -> tuple[mx.array, mx.array]:
         """Fetch ONLY the 4-token QSA blocks picked by the indexer + incomplete tail."""
         self.sparse_decode_calls += 1
         if self._can_use_gpu_direct():
             return self._fetch_sparse_qsa_gpu_direct(selected_qsa_blocks)
 
+        if getattr(self.engine, "_in_optimistic_pass", False) and self._can_use_dynamic_gpu_direct():
+            self.gpu_direct_decode_calls += 1
+            ok, ov, miss_mask = self._fetch_sparse_qsa_dynamic_gpu(
+                selected_qsa_blocks, record_ring=False
+            )
+            self.engine._optimistic_miss_flags.append(mx.any(miss_mask))
+            return ok, ov
+
         mx.eval(selected_qsa_blocks)
+        if overlap_arrays:
+            mx.async_eval(*overlap_arrays)
         raw_arr = np.ascontiguousarray(selected_qsa_blocks[0, 0], dtype=np.int32)
         n_ssd_qsa_blocks = self._ssd_page_count * self.qsa_per_page
         pool = self._pool_bf16_or_i8()
         chunk_cap = self._wave_cap()
+
+        if (
+            self._can_use_dynamic_gpu_direct()
+            and raw_arr.size <= chunk_cap
+            and raw_arr.size > 0
+            and int(raw_arr.min()) >= 0
+            and int(raw_arr.max()) < (self.offset // QSA_BLOCK_TOKENS)
+        ):
+            self._drain_pending_gpu_gather()
+            _hits, misses = self.engine.ensure_qsa_resident(
+                raw_arr,
+                self._ssd_pages_buf,
+                self._ssd_page_count,
+                self.qsa_per_page,
+            )
+            self.engine._step_ssd_misses = getattr(self.engine, "_step_ssd_misses", 0) + misses
+            ok, ov, _miss_mask = self._fetch_sparse_qsa_dynamic_gpu(
+                selected_qsa_blocks, record_ring=True
+            )
+            self.dynamic_gpu_gather_calls += 1
+            if self.async_prefetch:
+                uniq_pg = np.unique(raw_arr[raw_arr < n_ssd_qsa_blocks] >> self.qsa_shift)
+                if uniq_pg.size > 0:
+                    self._last_decode_gids = np.ascontiguousarray(
+                        self._ssd_pages_buf[uniq_pg], dtype=np.uint64
+                    )
+                    self._trigger_next_layer_prefetch()
+            return ok, ov
 
         sel_k: Optional[mx.array] = None
         sel_v: Optional[mx.array] = None
@@ -1448,12 +1773,13 @@ class MFlashSsdQsaCache(_BaseCache):
             and raw_arr.size <= chunk_cap
         ):
             self._drain_pending_gpu_gather()
-            slots_u32, sub_u32, pidx_u32, valid_cnt, _, _ = self.engine.plan_and_read_qsa_raw(
+            slots_u32, sub_u32, pidx_u32, valid_cnt, _, misses = self.engine.plan_and_read_qsa_raw(
                 raw_arr,
                 self._ssd_pages_buf,
                 self._ssd_page_count,
                 self.qsa_per_page,
             )
+            self.engine._step_ssd_misses = getattr(self.engine, "_step_ssd_misses", 0) + misses
             if valid_cnt > 0:
                 sel_k, sel_v = self._gather_qsa_from_raw_slots(pool, slots_u32, sub_u32, pidx_u32)
                 if self.async_prefetch:
@@ -1464,6 +1790,7 @@ class MFlashSsdQsaCache(_BaseCache):
         else:
             valid_arr = np.unique(raw_arr[(raw_arr >= 0) & (raw_arr < n_ssd_qsa_blocks)])
             sel_k, sel_v = self._fetch_qsa_block_ids_ssd(valid_arr)
+            self.engine._step_ssd_misses = getattr(self.engine, "_step_ssd_misses", 0) + 1
             if self.async_prefetch and valid_arr.size > 0:
                 uniq_pg = np.unique(valid_arr >> self.qsa_shift)
                 self._last_decode_gids = np.ascontiguousarray(
@@ -1796,6 +2123,7 @@ def install_qwen4_ssd_hook() -> None:
 
     orig_call = Qwen4ExpAttention.__call__
     orig_bi_qsa = Qwen4ExpBatchInvariantForward._qsa_attention
+    orig_lm_call = Qwen4ExpLanguageModel.__call__
 
     def _prepare_qkv_for_ssd(
         attn: Qwen4ExpAttention,
@@ -1853,6 +2181,20 @@ def install_qwen4_ssd_hook() -> None:
 
         selection = self.indexer.select(x, cache, position_ids)
         B, L, _ = x.shape
+        standard_causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
+        sparse_dec = (
+            selection is not None
+            and L == 1
+            and B == 1
+            and standard_causal_mask
+            and selection.zero_padding
+        )
+        if (
+            sparse_dec
+            and not cache._can_use_gpu_direct()
+            and not getattr(cache.engine, "_in_optimistic_pass", False)
+        ):
+            mx.async_eval(selection.selected_blocks)
 
         q_proj_output, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         queries, keys, values, gate = _prepare_qkv_for_ssd(
@@ -1863,15 +2205,11 @@ def install_qwen4_ssd_hook() -> None:
         prev_tail_v = cache.tail_v
         cache.append_kv(keys, values)
 
-        standard_causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
-        if (
-            selection is not None
-            and L == 1
-            and B == 1
-            and standard_causal_mask
-            and selection.zero_padding
-        ):
-            sel_k, sel_v = cache.fetch_sparse_qsa_decode(selection.selected_blocks)
+        if sparse_dec:
+            sel_k, sel_v = cache.fetch_sparse_qsa_decode(
+                selection.selected_blocks,
+                overlap_arrays=(queries, keys, values, gate),
+            )
             output = mx.fast.scaled_dot_product_attention(
                 queries, sel_k, sel_v, scale=self.scale, mask=None
             )
@@ -2089,8 +2427,103 @@ def install_qwen4_ssd_hook() -> None:
         output = output.transpose(0, 2, 1, 3).reshape(1, L, -1)
         return self._linear(attention.o_proj, output * mx.sigmoid(gate))
 
+    def ssd_aware_lm_call(
+        self: Qwen4ExpLanguageModel,
+        inputs: mx.array,
+        inputs_embeds: Optional[mx.array] = None,
+        mask: Optional[mx.array] = None,
+        cache: Optional[Any] = None,
+        **kwargs,
+    ):
+        if (
+            inputs is None
+            or inputs_embeds is not None
+            or getattr(inputs, "shape", None) != (1, 1)
+            or cache is None
+        ):
+            return orig_lm_call(
+                self, inputs, inputs_embeds=inputs_embeds, mask=mask, cache=cache, **kwargs
+            )
+
+        qsa_caches = [c for c in cache if isinstance(c, MFlashSsdQsaCache)]
+        if not qsa_caches:
+            return orig_lm_call(
+                self, inputs, inputs_embeds=inputs_embeds, mask=mask, cache=cache, **kwargs
+            )
+        eng = qsa_caches[0].engine
+        if (
+            not qsa_caches[0].gpu_direct_hit
+            or getattr(eng, "mlx_block_to_slot", None) is None
+            or eng.eviction_count() == 0
+            or getattr(eng, "_in_optimistic_pass", False)
+        ):
+            return orig_lm_call(
+                self, inputs, inputs_embeds=inputs_embeds, mask=mask, cache=cache, **kwargs
+            )
+
+        if getattr(eng, "_optimistic_ready", False):
+            saved_arrays = [
+                (
+                    c,
+                    list(c.cache),
+                    getattr(c, "_left_padding_advance", 0),
+                    getattr(c, "_lengths_advance", 0),
+                )
+                for c in cache
+                if not isinstance(c, MFlashSsdQsaCache)
+                and hasattr(c, "cache")
+                and isinstance(c.cache, list)
+            ]
+            eng._optimistic_miss_flags = []
+            eng._in_optimistic_pass = True
+            try:
+                out = orig_lm_call(
+                    self, inputs, inputs_embeds=inputs_embeds, mask=mask, cache=cache, **kwargs
+                )
+                miss_flags = list(eng._optimistic_miss_flags)
+            finally:
+                eng._in_optimistic_pass = False
+                eng._optimistic_miss_flags = []
+
+            if miss_flags:
+                any_miss = mx.any(mx.stack(miss_flags))
+                mx.eval(out.logits, any_miss)
+                if not bool(any_miss.item()):
+                    eng.optimistic_decode_hits = getattr(eng, "optimistic_decode_hits", 0) + 1
+                    return out
+                # Optimistic pass hit a cold block: roll back linear + QSA caches and replay exact
+                for c, prev_cache, lpa, lna in saved_arrays:
+                    c.cache[:] = prev_cache
+                    c._left_padding_advance = lpa
+                    c._lengths_advance = lna
+                for q in qsa_caches:
+                    q.trim(1)
+                eng.optimistic_decode_rollbacks = (
+                    getattr(eng, "optimistic_decode_rollbacks", 0) + 1
+                )
+                eng._optimistic_ready = False
+                eng._step_ssd_misses = 0
+                return orig_lm_call(
+                    self, inputs, inputs_embeds=inputs_embeds, mask=mask, cache=cache, **kwargs
+                )
+            eng.optimistic_decode_hits = getattr(eng, "optimistic_decode_hits", 0) + 1
+            return out
+
+        eng._step_ssd_misses = 0
+        before_dyn = qsa_caches[0].dynamic_gpu_gather_calls
+        out = orig_lm_call(
+            self, inputs, inputs_embeds=inputs_embeds, mask=mask, cache=cache, **kwargs
+        )
+        if (
+            eng._step_ssd_misses == 0
+            and qsa_caches[0].dynamic_gpu_gather_calls > before_dyn
+        ):
+            eng._optimistic_ready = True
+        return out
+
     Qwen4ExpAttention.__call__ = ssd_aware_call
     Qwen4ExpBatchInvariantForward._qsa_attention = ssd_aware_bi_qsa
+    Qwen4ExpLanguageModel.__call__ = ssd_aware_lm_call
     _PATCHED = True
 
 
