@@ -11,6 +11,29 @@ pub const SUB_BLOCK_BYTES: usize = 4096;
 pub const MIN_FREE_DISK_BYTES: u64 = 20 * 1024 * 1024 * 1024; // 20 GiB safety floor
 pub const MAX_STORE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB hard disk cap
 
+/// Enforce the 20 GiB free-disk floor by default; allow CI/low-disk overrides
+/// only when `MFLASHKV_ALLOW_LOW_DISK=1`, while still requiring `free >= required_bytes`.
+pub fn check_free_disk_space(free_disk: u64, required_bytes: u64) -> Result<(), String> {
+    let allow_low_disk = std::env::var("MFLASHKV_ALLOW_LOW_DISK")
+        .ok()
+        .as_deref()
+        == Some("1");
+    if !allow_low_disk && free_disk < MIN_FREE_DISK_BYTES {
+        return Err(format!(
+            "free disk {:.2} GiB < 20.00 GiB safety floor",
+            free_disk as f64 / (1024.0 * 1024.0 * 1024.0)
+        ));
+    }
+    if free_disk < required_bytes {
+        return Err(format!(
+            "free disk {:.2} MiB < required {:.2} MiB",
+            free_disk as f64 / (1024.0 * 1024.0),
+            required_bytes as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    Ok(())
+}
+
 extern "C" {
     pub fn mfk_metal_ctx_create() -> *mut c_void;
     pub fn mfk_metal_ctx_destroy(ctx: *mut c_void);
@@ -194,12 +217,7 @@ impl TempStore {
         assert!(total_bytes % (shards as u64 * stripe_bytes as u64) == 0);
 
         let free = sys::free_disk_bytes(dir)?;
-        if free < MIN_FREE_DISK_BYTES {
-            return Err(format!(
-                "free disk space {:.2} GiB < 20 GiB safety floor; aborting",
-                free as f64 / (1024.0 * 1024.0 * 1024.0)
-            ));
-        }
+        check_free_disk_space(free, total_bytes)?;
 
         let shard_bytes = total_bytes / shards as u64;
         let mut paths = Vec::with_capacity(shards);

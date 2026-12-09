@@ -18,7 +18,7 @@ A Mac-native split-phase NVMe SSD KV-cache offloading engine for **Apple Silicon
    - **`gpu_direct_hit=True`**: Skips CPU/Rust FFI sync on the GPU when `eviction_count() == 0`, falling back cleanly to LRU once evictions begin.
    - **`sparse_prefill=True`**: Multi-wave sparse prefill compaction fetching only QSA-selected prior blocks on SSD rather than full prefix history.
 4. **Cross-Turn SSD Persistence (`src/kv_store.rs`)**:
-   - Checkpoints metadata and SSD pages (`engine.checkpoint()`) so subsequent turns reopen cleanly without re-prefilling history.
+   - `engine.checkpoint()` persists the SSD block allocator and file header, while `MFlashSsdQsaCache.export_metadata()` / `restore_metadata()` persist the Python QSA cache state (page lists, un-flushed tail, scales, and indexer keys) across turns without re-prefilling history.
 
 ## Building & Testing
 
@@ -31,8 +31,13 @@ git clone https://github.com/okaybroda/mlx-flashkv.git && cd mlx-flashkv
 cargo build --release
 cargo test --release
 
+# Create a virtual environment and install Python bindings (+ MLX extras for Qwen4)
+python3 -m venv .venv
+.venv/bin/pip install -e ".[mlx]"
+# Or without editable install: PYTHONPATH=python python3 python/test_bridge.py
+
 # Verify Python ctypes bridge
-python3 python/test_bridge.py
+.venv/bin/python python/test_bridge.py
 
 # Verify Qwen4-35B-A3B MLX + Metal SSD unit tests
 .venv/bin/python python/test_qwen4_ssd.py

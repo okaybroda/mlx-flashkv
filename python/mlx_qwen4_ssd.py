@@ -85,12 +85,34 @@ def prepare_qwen4_external_ple_view(
 
     headers: dict[str, tuple[int, dict[str, Any]]] = {}
 
+    def _validated_shard_paths(fname: str) -> tuple[Path, Path]:
+        norm = os.path.normpath(fname)
+        if not fname or os.path.isabs(fname) or norm == ".." or norm.startswith(".." + os.sep):
+            raise ValueError(f"Invalid shard filename in weight_map: {fname!r}")
+        src_p = src / fname
+        dst_p = dst / fname
+        src_abs = os.path.abspath(str(src))
+        if not os.path.abspath(str(src_p)).startswith(src_abs + os.sep):
+            raise ValueError(f"Shard path escapes source directory: {fname!r}")
+        if not dst_p.resolve().is_relative_to(dst):
+            raise ValueError(f"Shard path escapes target directory: {fname!r}")
+        return src_p, dst_p
+
     def _tensor_desc(key: str) -> dict[str, Any]:
         fname = weight_map[key]
+        src_p, _ = _validated_shard_paths(fname)
         if fname not in headers:
-            with (src / fname).open("rb") as f:
-                hsz = struct.unpack("<Q", f.read(8))[0]
-                headers[fname] = (8 + hsz, json.loads(f.read(hsz)))
+            with src_p.open("rb") as f:
+                raw_len = f.read(8)
+                if len(raw_len) < 8:
+                    raise ValueError(f"Truncated safetensors header in {fname}")
+                hsz = struct.unpack("<Q", raw_len)[0]
+                if hsz > 256 * 1024 * 1024:
+                    raise ValueError(f"Safetensors header too large ({hsz} bytes) in {fname}")
+                hdr_bytes = f.read(hsz)
+                if len(hdr_bytes) < hsz:
+                    raise ValueError(f"Truncated safetensors JSON header in {fname}")
+                headers[fname] = (8 + hsz, json.loads(hdr_bytes))
         pstart, hdr = headers[fname]
         info = hdr[key]
         return {
@@ -138,7 +160,9 @@ def prepare_qwen4_external_ple_view(
     resident_wm = {k: v for k, v in weight_map.items() if not _PLE_SHARD_PREFIX_RE.match(k)}
     used_files = sorted(set(weight_map.values()))
     for fname in used_files:
-        os.link(src / fname, dst / fname)
+        src_p, dst_p = _validated_shard_paths(fname)
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        os.link(src_p, dst_p)
 
     dst_index = dict(index)
     dst_index["weight_map"] = resident_wm
@@ -1208,6 +1232,7 @@ class MFlashSsdQsaCache(_BaseCache):
             self.gpu_direct_hit
             and self._page_to_slot_mx is not None
             and self._ssd_page_count > 0
+            and len(self._page_to_slot_list) == self._ssd_page_count
             and self.head_dim % 8 == 0
             and self._pool_bf16_or_i8() is not None
             and self.engine.eviction_count() == 0

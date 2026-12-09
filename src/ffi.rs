@@ -241,6 +241,9 @@ pub extern "C" fn mfk_engine_fetch_qsa_blocks(
     if raw.is_null() {
         return -22;
     }
+    if unique_page_count > 0 && unique_global_ids.is_null() {
+        return -22;
+    }
     if qsa_block_count > 0
         && (unique_global_ids.is_null()
             || block_page_idx.is_null()
@@ -350,6 +353,9 @@ pub extern "C" fn mfk_engine_plan_and_read_qsa_slots(
     out_misses: *mut u32,
 ) -> i32 {
     if raw.is_null() {
+        return -22;
+    }
+    if unique_page_count > 0 && unique_global_ids.is_null() {
         return -22;
     }
     if qsa_block_count > 0

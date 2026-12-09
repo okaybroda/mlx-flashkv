@@ -1,4 +1,4 @@
-use crate::store::{MIN_FREE_DISK_BYTES, SUB_BLOCK_BYTES};
+use crate::store::{check_free_disk_space, SUB_BLOCK_BYTES};
 use crate::sys;
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
@@ -64,12 +64,7 @@ impl KvStoreFile {
             ));
         }
         let free_disk = sys::free_disk_bytes(&cfg.path)?;
-        if free_disk < MIN_FREE_DISK_BYTES {
-            return Err(format!(
-                "free disk {:.2} GiB < 20.00 GiB safety floor",
-                free_disk as f64 / (1024.0 * 1024.0 * 1024.0)
-            ));
-        }
+        check_free_disk_space(free_disk, cfg.max_bytes)?;
 
         let max_capacity_blocks = (cfg.max_bytes - base_offset) / cfg.block_bytes as u64;
         let existing_len = std::fs::metadata(&cfg.path).map(|m| m.len()).unwrap_or(0);
@@ -197,12 +192,8 @@ impl KvStoreFile {
             return Err("KvStoreFile max_bytes disk cap reached".to_string());
         }
         let free_disk = sys::free_disk_bytes(&self.path)?;
-        if free_disk < MIN_FREE_DISK_BYTES {
-            return Err(format!(
-                "free disk {:.2} GiB < 20.00 GiB safety floor",
-                free_disk as f64 / (1024.0 * 1024.0 * 1024.0)
-            ));
-        }
+        let grow_bytes = (target_blocks - self.capacity_blocks) * self.block_bytes as u64;
+        check_free_disk_space(free_disk, grow_bytes)?;
 
         // Pre-extend with a reused <=4 MiB non-zero buffer using F_NOCACHE so APFS
         // materializes real extents without page-cache bloat.
@@ -293,6 +284,10 @@ impl KvStoreFile {
 
     pub fn block_bytes(&self) -> usize {
         self.block_bytes
+    }
+
+    pub fn capacity_blocks(&self) -> u64 {
+        self.capacity_blocks
     }
 
     pub fn stats(&self) -> KvStoreStats {

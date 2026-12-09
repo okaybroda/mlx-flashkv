@@ -4,6 +4,7 @@ use std::path::Path;
 
 pub const O_RDONLY: c_int = 0;
 pub const O_RDWR: c_int = 2;
+pub const O_NOFOLLOW: c_int = 0x0100;
 pub const O_CREAT: c_int = 0x0200;
 pub const O_TRUNC: c_int = 0x0400;
 
@@ -90,7 +91,13 @@ pub fn open_direct_readonly(path: &Path) -> Result<c_int, String> {
 pub fn open_direct_create(path: &Path) -> Result<c_int, String> {
     let c_path = CString::new(path.to_string_lossy().as_bytes())
         .map_err(|e| format!("invalid path: {e}"))?;
-    let fd = unsafe { open(c_path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o600 as c_int) };
+    let fd = unsafe {
+        open(
+            c_path.as_ptr(),
+            O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW,
+            0o600 as c_int,
+        )
+    };
     if fd < 0 {
         return Err(format!(
             "open({}, O_CREAT) failed: {}",
@@ -109,7 +116,7 @@ pub fn open_direct_create(path: &Path) -> Result<c_int, String> {
 pub fn open_direct_readwrite(path: &Path) -> Result<c_int, String> {
     let c_path = CString::new(path.to_string_lossy().as_bytes())
         .map_err(|e| format!("invalid path: {e}"))?;
-    let fd = unsafe { open(c_path.as_ptr(), O_RDWR) };
+    let fd = unsafe { open(c_path.as_ptr(), O_RDWR | O_NOFOLLOW) };
     if fd < 0 {
         return Err(format!(
             "open({}, O_RDWR) failed: {}",
@@ -157,11 +164,15 @@ pub fn pread_exact(fd: c_int, buf: *mut u8, len: usize, offset: u64) -> Result<(
                 (offset + done as u64) as i64,
             )
         };
-        if n <= 0 {
-            let err = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(5);
-            return Err(err);
+        if n < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
+            if err == 4 {
+                continue;
+            }
+            return Err(if err == 0 { 5 } else { err });
+        }
+        if n == 0 {
+            return Err(5);
         }
         done += n as usize;
     }
@@ -179,11 +190,15 @@ pub fn pwrite_exact(fd: c_int, buf: *const u8, len: usize, offset: u64) -> Resul
                 (offset + done as u64) as i64,
             )
         };
-        if n <= 0 {
-            let err = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(5);
-            return Err(err);
+        if n < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
+            if err == 4 {
+                continue;
+            }
+            return Err(if err == 0 { 5 } else { err });
+        }
+        if n == 0 {
+            return Err(5);
         }
         done += n as usize;
     }

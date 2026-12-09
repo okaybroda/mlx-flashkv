@@ -1,6 +1,6 @@
 # `mlx-flashkv` Benchmark & Hillclimbing Report
 
-Measured on **Apple M4 Pro** (14 CPU cores = 10P + 4E, **24 GiB Unified Memory**, **16 KiB OS pages**, macOS 27.0.1).
+Measured on **Apple M4 Pro** (14 CPU cores = 10P + 4E, **24 GiB Unified Memory**, **16 KiB OS pages**, macOS).
 
 ## Safety & Honesty Guardrails
 
@@ -207,7 +207,7 @@ Idle reader baseline: `bs=16 P50 = 387.0 µs`, `bs=32 P50 = 529.0 µs`.
 | **8,192** | SSD (`96.1%` dec hit, prefill `496.5 t/s`) | `7.3 tok/s` | **`23.7 tok/s`** | **`3.25×`** | `34.2 tok/s` | `190.41 -> 25.54 MiB` |
 
 - **12,288-token prefill micro-breakdown (`8,192` slots / `128 MiB`):** `np = 0.2 ms`, `alloc = 7.6 ms`, `write = 2.1 ms`, `fetch_all = 249.8 ms` across all 10 QSA layers (`1,301.5 ms` total chunk time ≈ `393 tok/s`).
-- **Note on `16K/32K` re-run:** The optimized `16K/32K` re-run was stopped early for memory safety after system-wide macOS swap reached `12.7 GiB` while Qwen4's `14.1 GiB` active model weights + `9.54 GB` mmap table competed with other active desktop apps on the 24 GB machine. All temporary `.mflashkv` files were removed cleanly (`72 GiB` disk free).
+- **Note on `16K/32K` re-run:** The optimized `16K/32K` re-run was stopped early for memory safety after system-wide macOS swap reached `12.7 GiB` while Qwen4's `14.1 GiB` active model weights + `9.54 GB` mmap table competed with background OS/app memory pressure on the 24 GB machine. All temporary `.mflashkv` files were removed cleanly (`72 GiB` disk free).
 
 ---
 
@@ -258,7 +258,7 @@ Evaluated all four candidate optimizations across `3,072`-token needle recall (`
 
 ## Round 7 — Super-Long-Context Scaling on a 24 GiB Mac (`bench_long_context.py`)
 
-Pushed **Qwen4-35B-A3B** (`quant_bits=8, warm_writes=True, gpu_direct_hit=True, sparse_prefill=True`, prose filler) through `100,007` tokens and up to `140,071` tokens before user-requested stop, while comparing hot-pool sizes against macOS's Metal wired memory limit:
+Pushed **Qwen4-35B-A3B** (`quant_bits=8, warm_writes=True, gpu_direct_hit=True, sparse_prefill=True`, prose filler) through `100,007` tokens and up to `140,071` tokens before manual stop, while comparing hot-pool sizes against macOS's Metal wired memory limit:
 
 ### `512 MiB` Hot Pool (`32,768 × 16 KiB` slots, 24 GiB Sweet Spot)
 
@@ -268,7 +268,7 @@ Pushed **Qwen4-35B-A3B** (`quant_bits=8, warm_writes=True, gpu_direct_hit=True, 
 | `50,176` | `361.0 tok/s` | `—` | `100%` (`0` evict) | `158.9 MiB` | `—` | `490.0 MiB` | `15.76 GiB` | `9.36 GiB` |
 | `80,128` | `232.1 tok/s` | `—` | Spilling (`1.34M` evict) | `253.7 MiB` | `—` | `782.5 MiB` | `15.76 GiB` | `9.11 GiB` |
 | **`100,007` (Milestone)** | `145.0 tok/s` | **`23.8 tok/s`** | **`96.7%`** (`4,366` misses) | **`316.78 MiB`** | **`2,262.27 MiB`** (**`1,945.49 MiB` saved**) | `976.56 MiB` | **`15.765 GiB`** | `9.92 GiB` |
-| **`140,071` (Stopped by user)** | `128.6 tok/s` (`139.7` last) | `—` | 100% compacted (`sp_pf=5,187`) | `443.6 MiB` | `~3,168 MiB` | `1,367.8 MiB` | **`15.76 GiB`** *(flat since 50K)* | `9.50 GiB` |
+| **`140,071` (Manual ceiling stop)** | `128.6 tok/s` (`139.7` last) | `—` | 100% compacted (`sp_pf=5,187`) | `443.6 MiB` | `~3,168 MiB` | `1,367.8 MiB` | **`15.76 GiB`** *(flat since 50K)* | `9.50 GiB` |
 
 - **KV Compaction:** After `60K` tokens, `dense_calls` froze at `833` while `sparse_prefill_calls` climbed to `5,187` (`100%` sparse compacted prefill, avoiding dense SSD scans).
 - **100K Accuracy Note:** At `100,007` tokens, the early needle (`'amber-lynx-731'`) was missed (`all_needles_ok=false`, raw completion drifted under the 2–3 bit MoE expert quant + `int8` KV + un-templated repeating prose).

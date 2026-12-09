@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -89,9 +90,12 @@ void* mfk_metal_ctx_create(void) {
         NSError* err = nil;
         id<MTLIOCommandQueue> ioQueue = [device newIOCommandQueueWithDescriptor:ioDesc error:&err];
         if (!ioQueue) {
-            std::fprintf(stderr, "mfk_metal_ctx_create: newIOCommandQueueWithDescriptor failed: %s\n",
-                         err ? err.localizedDescription.UTF8String : "unknown");
-            return nullptr;
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                std::fprintf(stderr, "mfk_metal_ctx_create: MTLIOCommandQueue unavailable (%s); continuing without MTLIO\n",
+                             err ? err.localizedDescription.UTF8String : "unknown");
+            }
         }
 
         NSString* src = [NSString stringWithUTF8String:kMslSource];
@@ -196,6 +200,7 @@ void* mfk_io_file_open(void* raw_ctx, const char* path_cstr) {
     @autoreleasepool {
         MfkMetalCtx* ctx = static_cast<MfkMetalCtx*>(raw_ctx);
         NSString* nsPath = [NSString stringWithUTF8String:path_cstr];
+        if (!nsPath) return nullptr;
         NSURL* url = [NSURL fileURLWithPath:nsPath];
         NSError* err = nil;
         id<MTLIOFileHandle> fh = [ctx->device newIOFileHandleWithURL:url error:&err];
@@ -231,6 +236,9 @@ void* mfk_mtlio_submit_async(
     }
     @autoreleasepool {
         MfkMetalCtx* ctx = static_cast<MfkMetalCtx*>(raw_ctx);
+        if (!ctx->ioQueue) {
+            return nullptr;
+        }
         id<MTLIOFileHandle> fh = (__bridge id<MTLIOFileHandle>)raw_fh;
         id<MTLBuffer> dstBuf = (__bridge id<MTLBuffer>)raw_dst_buf;
 

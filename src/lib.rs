@@ -80,7 +80,9 @@ impl MacIoLink {
         num_threads: usize,
     ) -> Result<Self, String> {
         let metal = MetalContext::new()?;
-        let pool_bytes = cache_slots * block_bytes;
+        let pool_bytes = cache_slots
+            .checked_mul(block_bytes)
+            .ok_or_else(|| "pool size overflow".to_string())?;
         let pool_buf = metal.alloc_shared(pool_bytes)?;
         let planner = LruCachePlanner::new(cache_slots);
         let reader = SpinLockFreePoolPread::new(
@@ -219,6 +221,15 @@ impl MacIoLink {
         if self.pending_write_token.is_some() {
             return Err("previous write batch has not been finished yet".to_string());
         }
+        let cache_cap = self.planner.capacity() as u32;
+        for req in reqs {
+            if req.dst_slot >= cache_cap {
+                return Err(format!(
+                    "write dst_slot {} out of bounds (cache_slots={cache_cap})",
+                    req.dst_slot
+                ));
+            }
+        }
         self.pending_writes.clear();
         self.pending_write_slots.clear();
         for req in reqs {
@@ -311,8 +322,11 @@ impl MacKvEngine {
         cache_slots: usize,
         max_disk_bytes: u64,
     ) -> Result<Self, String> {
+        let pool_bytes = cache_slots
+            .checked_mul(block_bytes)
+            .ok_or_else(|| "pool size overflow".to_string())?;
         let metal = MetalContext::new()?;
-        let pool_buf = metal.alloc_shared(cache_slots * block_bytes)?;
+        let pool_buf = metal.alloc_shared(pool_bytes)?;
         Self::open_inner(
             path,
             block_bytes,
@@ -455,6 +469,14 @@ impl MacKvEngine {
         &mut self,
         selected_blocks: &[u64],
     ) -> Result<(Vec<u32>, usize, usize), String> {
+        let cap_blocks = self.store.capacity_blocks();
+        for &block_id in selected_blocks {
+            if block_id >= cap_blocks {
+                return Err(format!(
+                    "block_id {block_id} out of bounds (capacity_blocks={cap_blocks})"
+                ));
+            }
+        }
         if self.pending_token.is_some() {
             self.finish_reads()
                 .map_err(|e| format!("draining previous read batch failed with errno {e}"))?;
@@ -498,6 +520,22 @@ impl MacKvEngine {
         if self.pending_write_token.is_some() {
             return Err("previous write batch has not been finished yet".to_string());
         }
+        let cap_blocks = self.store.capacity_blocks();
+        let cache_cap = self.planner.capacity() as u32;
+        for req in reqs {
+            if req.block_id >= cap_blocks {
+                return Err(format!(
+                    "write block_id {} out of bounds (capacity_blocks={cap_blocks})",
+                    req.block_id
+                ));
+            }
+            if req.dst_slot >= cache_cap {
+                return Err(format!(
+                    "write dst_slot {} out of bounds (cache_slots={cache_cap})",
+                    req.dst_slot
+                ));
+            }
+        }
         self.pending_writes.clear();
         self.pending_write_slots.clear();
         for req in reqs {
@@ -525,6 +563,13 @@ impl MacKvEngine {
     ) -> Result<(), i32> {
         if block_ids.is_empty() {
             return Ok(());
+        }
+        if src_ptr.is_null() {
+            return Err(22);
+        }
+        let cap_blocks = self.store.capacity_blocks();
+        if block_ids.iter().any(|&b| b >= cap_blocks) {
+            return Err(22);
         }
         if self.pending_write_token.is_some() {
             self.finish_writes()?;
@@ -557,6 +602,14 @@ impl MacKvEngine {
         }
         if src_ptr.is_null() {
             return Err("src_ptr must be non-null".to_string());
+        }
+        let cap_blocks = self.store.capacity_blocks();
+        for &block_id in block_ids {
+            if block_id >= cap_blocks {
+                return Err(format!(
+                    "write_blocks_warm block_id {block_id} out of bounds (capacity_blocks={cap_blocks})"
+                ));
+            }
         }
         if self.pending_token.is_some() {
             self.finish_reads()
@@ -638,14 +691,22 @@ impl MacKvEngine {
             return Err("dst_k and dst_v pointers must be non-null".to_string());
         }
 
-        let half_bytes = 4 * head_dim * 2;
-        let head_stride = 8 * head_dim * 2;
-        let kv_stride = num_kv_heads * head_stride;
-        if self.block_bytes != 2 * kv_stride {
+        let half_bytes = head_dim
+            .checked_mul(8)
+            .ok_or_else(|| "half_bytes overflow".to_string())?;
+        let head_stride = head_dim
+            .checked_mul(16)
+            .ok_or_else(|| "head_stride overflow".to_string())?;
+        let kv_stride = num_kv_heads
+            .checked_mul(head_stride)
+            .ok_or_else(|| "kv_stride overflow".to_string())?;
+        let expected_block_bytes = kv_stride
+            .checked_mul(2)
+            .ok_or_else(|| "block_bytes overflow".to_string())?;
+        if self.block_bytes != expected_block_bytes {
             return Err(format!(
                 "block_bytes mismatch: engine has {}, QSA layout needs {}",
-                self.block_bytes,
-                2 * kv_stride
+                self.block_bytes, expected_block_bytes
             ));
         }
 
@@ -752,13 +813,19 @@ impl MacKvEngine {
             return Err("dst_k and dst_v pointers must be non-null".to_string());
         }
 
-        let page_head_bytes = 8 * head_dim * 2;
-        let kv_stride = num_kv_heads * page_head_bytes;
-        if self.block_bytes != 2 * kv_stride {
+        let page_head_bytes = head_dim
+            .checked_mul(16)
+            .ok_or_else(|| "page_head_bytes overflow".to_string())?;
+        let kv_stride = num_kv_heads
+            .checked_mul(page_head_bytes)
+            .ok_or_else(|| "kv_stride overflow".to_string())?;
+        let expected_block_bytes = kv_stride
+            .checked_mul(2)
+            .ok_or_else(|| "block_bytes overflow".to_string())?;
+        if self.block_bytes != expected_block_bytes {
             return Err(format!(
                 "block_bytes mismatch: engine has {}, KV layout needs {}",
-                self.block_bytes,
-                2 * kv_stride
+                self.block_bytes, expected_block_bytes
             ));
         }
 
@@ -1468,6 +1535,86 @@ mod tests {
             eng.plan_and_read_page_slots(chunk, &mut page_slots).unwrap();
         }
         assert!(eng.eviction_count() > 0);
+
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_safety_bounds_eof_and_ffi_null_guards() {
+        let dir = std::env::temp_dir().join("mflashkv_mac_safety_guards_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unexpected EOF in pread_exact must return Err(5) (EIO), never Err(0).
+        let eof_path = dir.join("short.bin");
+        std::fs::write(&eof_path, [1u8, 2, 3, 4]).unwrap();
+        let fd = sys::open_direct_readonly(&eof_path).unwrap();
+        let mut buf = [0u8; 64];
+        let res = sys::pread_exact(fd, buf.as_mut_ptr(), buf.len(), 0);
+        unsafe { sys::close(fd) };
+        assert_eq!(res, Err(5));
+
+        // 2. Engine bounds validation + overflow checks + FFI null-pointer guards.
+        let db_path = dir.join("bounds.mflashkv");
+        let max_bytes = 16384 + 16 * 16384;
+        let mut eng = MacKvEngine::open(db_path, 16384, 8, max_bytes).unwrap();
+        let _ids = eng.alloc_blocks(2).unwrap();
+
+        // Out-of-bounds block_id read and out-of-bounds dst_slot write must fail before mutating planner.
+        assert!(eng.plan_and_submit_reads(&[9999]).is_err());
+        assert_eq!(eng.stats().live_cache_entries, 0);
+        assert!(eng
+            .submit_writes(&[IoRequest {
+                block_id: 0,
+                dst_slot: 99,
+                _pad: 0,
+            }])
+            .is_err());
+        assert_eq!(eng.stats().writeback_pinned_slots, 0);
+
+        // Overflowing layout arithmetic must return Err cleanly.
+        let mut dummy = [0u8; 8];
+        assert!(eng
+            .fetch_qsa_blocks(
+                &[0],
+                &[0],
+                &[0],
+                usize::MAX,
+                256,
+                dummy.as_mut_ptr(),
+                dummy.as_mut_ptr(),
+            )
+            .is_err());
+
+        // FFI null guard when unique_page_count > 0 even if qsa_block_count == 0.
+        let raw = &mut eng as *mut MacKvEngine as *mut c_void;
+        let rc_qsa = ffi::mfk_engine_fetch_qsa_blocks(
+            raw,
+            std::ptr::null(),
+            2,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            2,
+            256,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(rc_qsa, -22);
+        let rc_slots = ffi::mfk_engine_plan_and_read_qsa_slots(
+            raw,
+            std::ptr::null(),
+            2,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(rc_slots, -22);
 
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
