@@ -1,0 +1,63 @@
+(version 1)
+(deny default)
+(import "system.sb")
+
+;; Process, shell & terminal execution inside the sandbox (inherited by all children)
+(allow process-exec)
+(allow process-fork)
+(allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox))
+(allow pseudo-tty)
+
+;; Path-traversal metadata only (stat/realpath; cannot list directories or read files)
+(allow file-read-metadata file-test-existence
+    (literal "/")
+    (literal "/Users")
+    (literal "/private")
+    (literal "/private/var")
+    (literal "/private/tmp")
+    (literal "/var")
+    (literal "/tmp")
+    (literal (param "TRAVERSE_1"))
+    (literal (param "TRAVERSE_2"))
+    (literal (param "TRAVERSE_3"))
+    (literal (param "TRAVERSE_4"))
+    (literal (param "TRAVERSE_5"))
+    (literal (param "TRAVERSE_6")))
+
+;; Read-only OS CLI binaries, Homebrew toolchain, harness scripts, and Python venv
+(allow file-read* file-test-existence file-map-executable
+    (subpath "/usr")
+    (subpath "/bin")
+    (subpath "/sbin")
+    (subpath "/Library/Frameworks")
+    (subpath "/opt/homebrew")
+    (subpath (param "VENV_DIR"))
+    (subpath (param "PYTHON_BASE")))
+
+(allow file-read* file-test-existence
+    (subpath "/private/etc")
+    (subpath "/etc")
+    (subpath "/private/var/select")
+    (literal "/dev/tty")
+    (literal "/dev/ptmx")
+    (regex #"^/dev/ttys[0-9]+$")
+    (subpath (param "HARNESS_DIR")))
+
+;; Safe standard devices for I/O
+(allow file-write-data
+    (literal "/dev/tty")
+    (literal "/dev/ptmx")
+    (regex #"^/dev/ttys[0-9]+$"))
+
+;; Strict read/write confinement: ONLY the disposable workspace + sandbox home/tmp
+(allow file-read* file-test-existence file-write* file-map-executable
+    (subpath (param "WORKSPACE"))
+    (subpath (param "SANDBOX_HOME"))
+    (subpath (param "SANDBOX_TMP")))
+
+;; Default-deny all networking; permit ONLY loopback TCP to the exact local inference port
+(deny network*)
+(allow network-outbound
+    (literal "/private/var/run/syslog")
+    (remote ip (string-append "localhost:" (param "PORT"))))

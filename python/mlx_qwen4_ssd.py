@@ -3836,6 +3836,7 @@ def generate_qwen4_mtp_ssd(
     eos_ids: Optional[set[int]] = None,
     chunk_size: int = 512,
     clear_cache_interval: int = 4096,
+    lookup_prefix_ids: Optional[list[int]] = None,
 ) -> tuple[list[int], dict[str, Any]]:
     """Prefill in chunks and decode with native Qwen4 MTP speculative verification over SSD KV."""
     import time
@@ -4056,6 +4057,78 @@ class PromptLookupDrafter:
             self._cooldown -= 1
 
 
+def make_thinking_budget_criteria(
+    tokenizer: Any,
+    thinking_budget: int,
+    *,
+    closing_message: str = "\nOkay, I've thought enough. Let me act now.\n",
+    thinking_start_token: str = "<think>",
+    thinking_end_token: str = "</think>",
+    prompt_preopens_thinking: bool = True,
+) -> Any:
+    """Create an ``mlx_vlm.utils.ThinkingBudgetCriteria`` with an optional wrap-up cue."""
+    from mlx_vlm.utils import ThinkingBudgetCriteria
+
+    criteria = ThinkingBudgetCriteria(
+        tokenizer=tokenizer,
+        thinking_budget=int(thinking_budget),
+        thinking_start_token=thinking_start_token,
+        thinking_end_token=thinking_end_token,
+        enable_thinking=True,
+        prompt_preopens_thinking=prompt_preopens_thinking,
+    )
+    if closing_message:
+        msg_ids = list(tokenizer.encode(closing_message, add_special_tokens=False))
+        criteria._forced_sequence = msg_ids + [int(criteria.thinking_end_token_id)]
+    return criteria
+
+
+def _sample_token_from_logits(
+    logits_1d: mx.array,
+    *,
+    temperature: float,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    presence_penalty: float = 0.0,
+    seen_tokens: Optional[set[int]] = None,
+) -> int:
+    """Sample or greedily pick one token ID from 1D logits in MLX."""
+    logits = logits_1d.reshape(-1).astype(mx.float32)
+    if presence_penalty > 0.0 and seen_tokens:
+        seen_idx = mx.array(sorted(seen_tokens), dtype=mx.int32)
+        logits = logits.at[seen_idx].add(-float(presence_penalty))
+
+    if temperature <= 0.0:
+        tok_arr = mx.argmax(logits, axis=-1)
+        mx.eval(tok_arr)
+        return int(tok_arr.item())
+
+    vocab_size = int(logits.shape[0])
+    if 0 < top_k < vocab_size:
+        top_idx = mx.argpartition(-logits, kth=top_k - 1)[:top_k]
+        cand_logits = logits[top_idx]
+    else:
+        top_idx = None
+        cand_logits = logits
+
+    scaled = cand_logits / float(temperature)
+    if 0.0 < top_p < 1.0:
+        order = mx.argsort(-scaled)
+        sorted_logits = scaled[order]
+        probs = mx.softmax(sorted_logits, axis=-1)
+        cumprobs = mx.cumsum(probs, axis=-1)
+        keep = (cumprobs - probs) < float(top_p)
+        masked = mx.where(keep, sorted_logits, -1e9)
+        picked_pos = mx.random.categorical(masked)
+        picked_local = order[picked_pos]
+    else:
+        picked_local = mx.random.categorical(scaled)
+
+    tok_arr = top_idx[picked_local] if top_idx is not None else picked_local
+    mx.eval(tok_arr)
+    return int(tok_arr.item())
+
+
 def generate_qwen4_speculative_ssd(
     language_model: Any,
     caches: list[Any],
@@ -4073,8 +4146,14 @@ def generate_qwen4_speculative_ssd(
     eos_ids: Optional[set[int]] = None,
     chunk_size: int = 512,
     clear_cache_interval: int = 4096,
+    lookup_prefix_ids: Optional[list[int]] = None,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    presence_penalty: float = 0.0,
+    thinking_budget_criteria: Optional[Any] = None,
 ) -> tuple[list[int], dict[str, Any]]:
-    """Chunked prefill and 1:1 exact greedy decode in 'prompt_lookup', 'single', or 'mtp' mode."""
+    """Chunked prefill and SSD decode in 'prompt_lookup', 'single', or 'mtp' mode."""
     import time
 
     if mode not in ("prompt_lookup", "single", "mtp"):
@@ -4109,7 +4188,11 @@ def generate_qwen4_speculative_ssd(
             "draft_acceptance_rate": 0.0,
             "mean_tokens_per_spec_round": 0.0,
             "mean_tokens_per_step": 0.0,
+            "thinking_budget_triggered": False,
         }
+
+    use_sampling = (temperature > 0.0) or (presence_penalty > 0.0)
+    seen_tokens: Optional[set[int]] = set() if presence_penalty > 0.0 else None
 
     n_prompt = len(prompt_ids)
     t_pf0 = time.perf_counter()
@@ -4120,9 +4203,19 @@ def generate_qwen4_speculative_ssd(
         chunk_mx = mx.array([prompt_ids[pos:end]], dtype=mx.int32)
         out = language_model(chunk_mx, cache=caches)
         if end == n_prompt:
-            tok_arr = mx.argmax(out.logits[0, -1], axis=-1)
-            mx.eval(tok_arr)
-            first_tok = int(tok_arr.reshape(-1).item())
+            if use_sampling:
+                first_tok = _sample_token_from_logits(
+                    out.logits[0, -1],
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    presence_penalty=presence_penalty,
+                    seen_tokens=seen_tokens,
+                )
+            else:
+                tok_arr = mx.argmax(out.logits[0, -1], axis=-1)
+                mx.eval(tok_arr)
+                first_tok = int(tok_arr.reshape(-1).item())
         else:
             mx.eval(out.logits[0, -1])
         pos = end
@@ -4132,6 +4225,9 @@ def generate_qwen4_speculative_ssd(
     prefill_s = t_pf1 - t_pf0
 
     generated: list[int] = [first_tok]
+    if seen_tokens is not None:
+        seen_tokens.add(first_tok)
+    thinking_budget_triggered = False
     if eos_ids and first_tok in eos_ids:
         return generated, {
             "prefill_s": round(prefill_s, 3),
@@ -4147,20 +4243,31 @@ def generate_qwen4_speculative_ssd(
             "draft_acceptance_rate": 0.0,
             "mean_tokens_per_spec_round": 0.0,
             "mean_tokens_per_step": 0.0,
+            "thinking_budget_triggered": thinking_budget_triggered,
         }
 
+    if thinking_budget_criteria is not None:
+        if thinking_budget_criteria(first_tok) is not None:
+            thinking_budget_triggered = True
+
     drafter: Optional[PromptLookupDrafter] = None
-    if mode == "prompt_lookup":
+    if mode == "prompt_lookup" and not use_sampling:
         drafter = PromptLookupDrafter(
             min_ngram=min_ngram,
             max_ngram=max_ngram,
             max_draft=min(7, max_draft_tokens),
             cooldown_on_reject=cooldown_on_reject,
         )
+        if lookup_prefix_ids:
+            drafter.feed(lookup_prefix_ids)
         drafter.feed(prompt_ids)
         drafter.feed([first_tok])
 
-    fused_fn = getattr(language_model, "fused_greedy_decode", None) if use_fused_greedy else None
+    fused_fn = (
+        getattr(language_model, "fused_greedy_decode", None)
+        if (use_fused_greedy and not use_sampling)
+        else None
+    )
     verify_hidden_fn = getattr(language_model, "speculative_verify_hidden", None)
     argmax_hidden_fn = getattr(language_model, "speculative_argmax_from_hidden", None)
     logits_hidden_fn = getattr(language_model, "speculative_logits_from_hidden", None)
@@ -4182,18 +4289,52 @@ def generate_qwen4_speculative_ssd(
     while len(generated) < max_new_tokens and not hit_eos:
         rem = max_new_tokens - len(generated)
         last_tok = generated[-1]
+        pending_forced = (
+            thinking_budget_criteria.pop_forced_token_id()
+            if thinking_budget_criteria is not None
+            else None
+        )
         draft_list: list[int] = []
-        if drafter is not None and rem >= 2 and callable(verify_hidden_fn) and callable(argmax_hidden_fn):
+        if (
+            pending_forced is None
+            and drafter is not None
+            and rem >= 2
+            and callable(verify_hidden_fn)
+            and callable(argmax_hidden_fn)
+        ):
             draft_list, _ = drafter.propose(max_draft=min(max_draft_tokens, 7, rem - 1))
 
-        if not draft_list:
+        if pending_forced is not None or not draft_list:
             tok_mx = mx.array([[last_tok]], dtype=mx.int32)
-            nxt_arr = fused_fn(tok_mx, cache=caches) if callable(fused_fn) else None
-            if nxt_arr is None:
-                nxt_arr = mx.argmax(language_model(tok_mx, cache=caches).logits[0, -1], axis=-1)
-            mx.eval(nxt_arr)
-            nxt = int(nxt_arr.reshape(-1).item())
+            if pending_forced is not None:
+                thinking_budget_triggered = True
+                step_arr = fused_fn(tok_mx, cache=caches) if callable(fused_fn) else None
+                if step_arr is None:
+                    step_arr = language_model(tok_mx, cache=caches).logits[0, -1]
+                mx.eval(step_arr)
+                nxt = int(pending_forced)
+            elif use_sampling:
+                out = language_model(tok_mx, cache=caches)
+                nxt = _sample_token_from_logits(
+                    out.logits[0, -1],
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    presence_penalty=presence_penalty,
+                    seen_tokens=seen_tokens,
+                )
+            else:
+                nxt_arr = fused_fn(tok_mx, cache=caches) if callable(fused_fn) else None
+                if nxt_arr is None:
+                    nxt_arr = mx.argmax(language_model(tok_mx, cache=caches).logits[0, -1], axis=-1)
+                mx.eval(nxt_arr)
+                nxt = int(nxt_arr.reshape(-1).item())
             generated.append(nxt)
+            if seen_tokens is not None:
+                seen_tokens.add(nxt)
+            if thinking_budget_criteria is not None:
+                if thinking_budget_criteria(nxt) is not None:
+                    thinking_budget_triggered = True
             if drafter is not None:
                 drafter.feed([nxt])
                 drafter.tick_single_token()
@@ -4217,12 +4358,17 @@ def generate_qwen4_speculative_ssd(
                         break
                 emitted_now = (draft_list[:accepted] + [target_row[accepted]])[:rem]
                 commit_keep = min(accepted + 1, len(emitted_now))
-                if eos_ids:
-                    for j, tok_j in enumerate(emitted_now):
-                        if tok_j in eos_ids:
+                for j, tok_j in enumerate(emitted_now):
+                    if eos_ids and tok_j in eos_ids:
+                        emitted_now = emitted_now[: j + 1]
+                        commit_keep = j + 1
+                        hit_eos = True
+                        break
+                    if thinking_budget_criteria is not None:
+                        if thinking_budget_criteria(tok_j) is not None:
+                            thinking_budget_triggered = True
                             emitted_now = emitted_now[: j + 1]
                             commit_keep = j + 1
-                            hit_eos = True
                             break
                 txn.commit([commit_keep])
             except BaseException:
@@ -4234,6 +4380,8 @@ def generate_qwen4_speculative_ssd(
             total_accepted_drafts += min(accepted, len(emitted_now))
             total_emitted_in_spec += len(emitted_now)
             generated.extend(emitted_now)
+            if seen_tokens is not None:
+                seen_tokens.update(emitted_now)
             if drafter is not None:
                 drafter.record_outcome(accepted, len(draft_list))
                 drafter.feed(emitted_now)
@@ -4282,4 +4430,5 @@ def generate_qwen4_speculative_ssd(
             round(total_emitted_in_spec / spec_rounds, 3) if spec_rounds > 0 else 0.0
         ),
         "mean_tokens_per_step": round(n_step / total_steps, 3) if total_steps > 0 else 0.0,
+        "thinking_budget_triggered": thinking_budget_triggered,
     }

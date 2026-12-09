@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
@@ -17,6 +18,9 @@ from mlx_qwen4_ssd import (
     MFlashSsdQsaCache,
     PromptLookupDrafter,
     QSA_BLOCK_TOKENS,
+    _sample_token_from_logits,
+    generate_qwen4_speculative_ssd,
+    make_thinking_budget_criteria,
     open_mlx_zero_copy_engine,
 )
 from mlx_vlm.models.qwen4_exp.language import QSAKVCache
@@ -1972,6 +1976,175 @@ def test_prompt_lookup_drafter() -> None:
     print("[PASS] test_prompt_lookup_drafter (longest ngram, self-exclude, MoE caps, cooldown)")
 
 
+class _MockBudgetTokenizer:
+    _VOCAB = {
+        "<think>": [1],
+        "</think>": [2],
+        "\n": [3],
+        "STOP": [30, 31],
+    }
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        if text in self._VOCAB:
+            return list(self._VOCAB[text])
+        return [50 + (ord(c) % 10) for c in text]
+
+
+class _MockBudgetCache:
+    def __init__(self) -> None:
+        self.tokens: list[int] = []
+
+    @property
+    def offset(self) -> int:
+        return len(self.tokens)
+
+
+class _MockBudgetTxn:
+    def __init__(self, cache: _MockBudgetCache, staged: list[int]) -> None:
+        self.cache = cache
+        self.staged = staged
+
+    def commit(self, counts: list[int]) -> None:
+        self.cache.tokens.extend(self.staged[: int(counts[0])])
+
+    def abort(self) -> None:
+        pass
+
+
+class _MockRamblingLM:
+    vocab_size = 128
+
+    def _predict_after(self, prefix: list[int]) -> int:
+        # Ramble in cyclic [10, 11, 12, 13] inside <think>, then finish [20, 21, 99] after </think>=2.
+        if 2 in prefix:
+            after = prefix[prefix.index(2) + 1 :]
+            if len(after) == 0:
+                return 20
+            if len(after) == 1:
+                return 21
+            return 99
+        last = prefix[-1]
+        if 10 <= last <= 13:
+            return 10 if last == 13 else last + 1
+        return 10
+
+    def _logits_row(self, tok_id: int) -> list[float]:
+        row = [-20.0] * self.vocab_size
+        row[tok_id] = 20.0
+        return row
+
+    def __call__(self, inputs: mx.array, cache: list[_MockBudgetCache]) -> Any:
+        seq = [int(x) for x in inputs.reshape(-1).tolist()]
+        c = cache[0]
+        rows = []
+        hist = list(c.tokens)
+        for t in seq:
+            hist.append(t)
+            rows.append(self._logits_row(self._predict_after(hist)))
+        c.tokens.extend(seq)
+        logits = mx.array([rows], dtype=mx.float32)
+
+        class _Out:
+            def __init__(self, lg: mx.array) -> None:
+                self.logits = lg
+
+        return _Out(logits)
+
+    def speculative_verify_hidden(
+        self, verify_mx: mx.array, caches: list[_MockBudgetCache]
+    ) -> tuple[mx.array, None, _MockBudgetTxn]:
+        seq = [int(x) for x in verify_mx.reshape(-1).tolist()]
+        c = caches[0]
+        preds = []
+        hist = list(c.tokens)
+        for t in seq:
+            hist.append(t)
+            preds.append(self._predict_after(hist))
+        hidden = mx.array([preds], dtype=mx.int32)
+        return hidden, None, _MockBudgetTxn(c, seq)
+
+    def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
+        return hidden
+
+
+def test_thinking_budget_single_and_speculative() -> None:
+    tok = _MockBudgetTokenizer()
+    lm = _MockRamblingLM()
+    prompt_ids = [10, 11, 12, 13, 10, 11, 12, 13]
+
+    for mode in ("single", "prompt_lookup"):
+        caches = [_MockBudgetCache()]
+        criteria = make_thinking_budget_criteria(
+            tok,
+            thinking_budget=5,
+            closing_message="STOP",
+            prompt_preopens_thinking=True,
+        )
+        gen_ids, stats = generate_qwen4_speculative_ssd(
+            lm,
+            caches,
+            prompt_ids,
+            max_new_tokens=32,
+            mode=mode,
+            max_draft_tokens=6,
+            min_ngram=3,
+            eos_ids={99},
+            thinking_budget_criteria=criteria,
+        )
+        assert stats["thinking_budget_triggered"] is True, f"{mode}: budget should trigger"
+        assert gen_ids == [10, 11, 12, 13, 10, 11, 30, 31, 2, 20, 21, 99], (
+            f"{mode}: unexpected gen_ids={gen_ids}"
+        )
+        assert caches[0].offset == len(prompt_ids) + len(gen_ids) - 1, (
+            f"{mode}: cache offset mismatch {caches[0].offset} != {len(prompt_ids) + len(gen_ids) - 1}"
+        )
+        if mode == "prompt_lookup":
+            assert stats["spec_rounds"] >= 1, f"expected spec_rounds >= 1, got {stats}"
+    print("[PASS] test_thinking_budget_single_and_speculative (single + prompt_lookup cache parity)")
+
+
+def test_sampling_top_k_top_p_presence() -> None:
+    logits = mx.array([10.0, 9.0, 2.0, -5.0], dtype=mx.float32)
+    # Presence penalty pushes token 0 below token 1 even in greedy mode
+    picked_greedy = _sample_token_from_logits(
+        logits, temperature=0.0, presence_penalty=5.0, seen_tokens={0}
+    )
+    assert picked_greedy == 1, f"expected token 1 after presence penalty, got {picked_greedy}"
+
+    mx.random.seed(42)
+    for _ in range(12):
+        picked = _sample_token_from_logits(
+            logits, temperature=0.6, top_p=0.95, top_k=2, presence_penalty=0.0
+        )
+        assert picked in (0, 1), f"top_k=2 sampled out-of-range token {picked}"
+
+    # Verify generate_qwen4_speculative_ssd sampling path + cache consistency
+    tok = _MockBudgetTokenizer()
+    lm = _MockRamblingLM()
+    prompt_ids = [10, 11, 12, 13, 2]
+    caches = [_MockBudgetCache()]
+    criteria = make_thinking_budget_criteria(
+        tok, thinking_budget=5, closing_message="STOP", prompt_preopens_thinking=False
+    )
+    gen_ids, stats = generate_qwen4_speculative_ssd(
+        lm,
+        caches,
+        prompt_ids,
+        max_new_tokens=16,
+        mode="prompt_lookup",
+        eos_ids={99},
+        temperature=0.6,
+        top_p=0.95,
+        top_k=20,
+        presence_penalty=1.0,
+        thinking_budget_criteria=criteria,
+    )
+    assert gen_ids == [20, 21, 99], f"unexpected sampled gen_ids={gen_ids}"
+    assert stats["thinking_budget_triggered"] is False
+    assert caches[0].offset == len(prompt_ids) + len(gen_ids) - 1
+    print("[PASS] test_sampling_top_k_top_p_presence")
+
+
 if __name__ == "__main__":
     try:
         for zc in [False, True]:
@@ -1993,6 +2166,8 @@ if __name__ == "__main__":
         test_compact_and_quantized_indexer()
         test_speculative_cache_transaction()
         test_prompt_lookup_drafter()
+        test_thinking_budget_single_and_speculative()
+        test_sampling_top_k_top_p_presence()
         print("ALL QWEN4 SSD UNIT TESTS PASSED")
     finally:
         if os.path.exists(STORE_PATH):
