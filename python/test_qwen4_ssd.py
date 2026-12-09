@@ -351,15 +351,23 @@ def test_ssd_config_and_session() -> None:
     cfg_exact = MFlashSsdConfig.exact(STORE_PATH, hot_pool_mib=16)
     assert cfg_exact.quant_bits == 16
     assert cfg_exact.warm_writes is True
-    assert cfg_exact.gpu_direct_hit is False
+    assert cfg_exact.gpu_direct_hit is True
+    assert cfg_exact.async_prefetch is True
     assert cfg_exact.sparse_prefill is True
+    assert cfg_exact.index_quant_bits == 16
     assert cfg_exact.resolved_cache_slots == (16 * 1024 * 1024) // 16384
 
     cfg_fast = MFlashSsdConfig.int8_fast(STORE_PATH, hot_pool_mib=8)
     assert cfg_fast.quant_bits == 8
+    assert cfg_fast.kv_group_size == 32
     assert cfg_fast.warm_writes is True
     assert cfg_fast.gpu_direct_hit is True
+    assert cfg_fast.async_prefetch is True
+    assert cfg_fast.index_quant_bits == 16
     assert cfg_fast.resolved_cache_slots == (8 * 1024 * 1024) // 16384
+
+    cfg_i4 = MFlashSsdConfig.int4_turbo(STORE_PATH, hot_pool_mib=8)
+    assert cfg_i4.quant_bits == 4 and cfg_i4.kv_group_size == 64 and cfg_i4.index_quant_bits == 16
 
     for bad_kwargs in [
         {"quant_bits": 3},
@@ -690,18 +698,62 @@ def test_int8_ssd_quantization() -> None:
                 sdpa_diff = float(
                     mx.max(mx.abs(out_ssd.astype(mx.float32) - out_ref.astype(mx.float32))).item()
                 )
-                assert sdpa_diff < 0.05, f"int8 SDPA diff {sdpa_diff} at len={target_len} gd={gpu_direct}"
+                assert sdpa_diff < 0.02, f"uint8 SDPA diff {sdpa_diff} at len={target_len} gd={gpu_direct}"
             finally:
                 engine.close()
 
-    # Also test int8 trim + checkpoint/reopen persistence
+    # Test group_size=(32, 64, 128) tight SDPA parity on group_size=32 (< 0.008) for zc True & False
+    for zc_flag in (False, True):
+        for gs in (32, 64, 128):
+            if os.path.exists(STORE_PATH):
+                os.remove(STORE_PATH)
+            eng_gs = open_mlx_zero_copy_engine(
+                STORE_PATH, block_bytes=BLOCK_BYTES, cache_slots=64, max_disk_bytes=128 * 1024 * 1024, quant_bits=8
+            ) if zc_flag else MFlashKvEngine(
+                STORE_PATH, block_bytes=BLOCK_BYTES, cache_slots=64, max_disk_bytes=128 * 1024 * 1024
+            )
+            try:
+                ref_gs = QSAKVCache()
+                ssd_gs = MFlashSsdQsaCache(
+                    engine=eng_gs,
+                    layer_idx=0,
+                    num_kv_heads=NUM_KV_HEADS,
+                    head_dim=HEAD_DIM,
+                    quant_bits=8,
+                    kv_group_size=gs,
+                    gpu_direct_hit=zc_flag,
+                )
+                kg, vg = make_kv(rng, 263)
+                rkg, rvg = ref_gs.update_and_fetch(kg, vg)
+                ssd_gs.append_kv(kg, vg)
+                picks_g = np.arange(0, 64, 4, dtype=np.int32)
+                skg, svg = ssd_gs.fetch_sparse_qsa_decode(mx.array(picks_g.reshape(1, 1, 16), dtype=mx.int32))
+                qg = mx.array(rng.normal(0.0, 0.5, size=(1, 16, 1, HEAD_DIM)).astype(np.float32)).astype(mx.bfloat16)
+                out_g = mx.fast.scaled_dot_product_attention(qg, skg, svg, scale=scale, mask=None)
+                exp_t = []
+                for qb in picks_g.tolist():
+                    exp_t.extend(range(qb * 4, qb * 4 + 4))
+                exp_t.extend(range(260, 263))
+                out_rg = mx.fast.scaled_dot_product_attention(
+                    qg, rkg[:, :, mx.array(exp_t, dtype=mx.int32), :], rvg[:, :, mx.array(exp_t, dtype=mx.int32), :], scale=scale, mask=None
+                )
+                mx.eval(out_g, out_rg)
+                diff_g = float(mx.max(mx.abs(out_g.astype(mx.float32) - out_rg.astype(mx.float32))).item())
+                tol = 0.008 if gs == 32 else 0.025
+                assert diff_g < tol, f"uint8 gs={gs} zc={zc_flag} SDPA diff={diff_g} >= {tol}"
+            finally:
+                eng_gs.close()
+
+    # Also test uint8 trim + checkpoint/reopen persistence + kv_group_size mismatch check
     if os.path.exists(STORE_PATH):
         os.remove(STORE_PATH)
     engine = open_mlx_zero_copy_engine(
         STORE_PATH, block_bytes=BLOCK_BYTES, cache_slots=64, max_disk_bytes=128 * 1024 * 1024, quant_bits=8
     )
     try:
-        ssd = MFlashSsdQsaCache(engine=engine, layer_idx=0, num_kv_heads=NUM_KV_HEADS, head_dim=HEAD_DIM, quant_bits=8)
+        ssd = MFlashSsdQsaCache(
+            engine=engine, layer_idx=0, num_kv_heads=NUM_KV_HEADS, head_dim=HEAD_DIM, quant_bits=8, kv_group_size=32
+        )
         k, v = make_kv(rng, 100)
         ssd.append_kv(k, v)
         ssd.trim(23)
@@ -718,14 +770,26 @@ def test_int8_ssd_quantization() -> None:
         STORE_PATH, block_bytes=BLOCK_BYTES, cache_slots=64, max_disk_bytes=128 * 1024 * 1024, quant_bits=8
     )
     try:
-        ssd2 = MFlashSsdQsaCache(engine=engine2, layer_idx=0, num_kv_heads=NUM_KV_HEADS, head_dim=HEAD_DIM, quant_bits=8)
+        bad8 = MFlashSsdQsaCache(
+            engine=engine2, layer_idx=0, num_kv_heads=NUM_KV_HEADS, head_dim=HEAD_DIM, quant_bits=8, kv_group_size=64
+        )
+        bad_err = False
+        try:
+            bad8.restore_metadata(meta)
+        except ValueError:
+            bad_err = True
+        assert bad_err, "expected ValueError on uint8 kv_group_size mismatch"
+
+        ssd2 = MFlashSsdQsaCache(
+            engine=engine2, layer_idx=0, num_kv_heads=NUM_KV_HEADS, head_dim=HEAD_DIM, quant_bits=8, kv_group_size=32
+        )
         ssd2.restore_metadata(meta)
         rk, rv = ssd2.fetch_all()
         mx.eval(rk, rv)
         assert np.array_equal(ok_np, np.array(rk.view(mx.uint16), copy=False))
     finally:
         engine2.close()
-    print("[PASS] test_int8_ssd_quantization (all 16 residues, GPU-direct & LRU, trim + persistence)")
+    print("[PASS] test_int8_ssd_quantization (all 16 residues, group_size 32/64/128, GPU-direct & LRU, trim + persistence)")
 
 
 def test_raw_planner_ring_state_and_async_prefetch() -> None:
@@ -1493,6 +1557,7 @@ def test_compact_and_quantized_indexer() -> None:
     )
     rotary = _SimpleRotary(128)
     indexer = Qwen4ExpQSAIndexer(cfg_idx, rotary)
+    indexer.set_dtype(mx.bfloat16)
     mx.eval(indexer.parameters())
 
     rng = np.random.default_rng(777)
@@ -1592,6 +1657,15 @@ def test_compact_and_quantized_indexer() -> None:
                 np.sort(np.asarray(s_ref.selected_blocks[0, 0])),
                 np.sort(np.asarray(s_16.selected_blocks[0, 0])),
             ), "post-trim compact index_quant_bits=16 drifted from QSAKVCache"
+
+        # Verify fused Metal bf16 indexer kernel score parity vs float32 reference (< 1e-4)
+        q_probe = mx.array(rng.normal(0.0, 0.5, size=(1, 4, 3, 128)).astype(np.float32), dtype=mx.bfloat16)
+        n_b = c16._idx_total_blk_count()
+        sc_fused = c16.score_compact_index_blocks_fused(q_probe, n_b, 128)
+        sc_ref = mx.sum(mx.maximum(c16.score_compact_index_blocks(q_probe, n_b), 0), axis=1) / (128**0.5)
+        mx.eval(sc_fused, sc_ref)
+        f_diff = float(mx.max(mx.abs(sc_fused - sc_ref)).item())
+        assert f_diff < 1e-4, f"fused bf16 indexer score kernel diff={f_diff} >= 1e-4"
 
         # Persistence roundtrip for compact 8-bit indexer
         meta8 = c8.export_metadata()

@@ -448,3 +448,34 @@ Measured on intact `Qwen4-35B-A3B-oQ2.5e-mtp` (`13.519 GiB` active, `quant_bits=
   2. **`2.72×` faster 100K prefill (`10.82 min → 3.97 min`):** Window prefill stayed at `525.9 tok/s` (`10K`), `413.2 tok/s` (`50K`), `374.5 tok/s` (`80K`), and `339.7 tok/s` (`100K`), with **0 dense or spill stalls**.
   3. **`24.0×` QSA RAM reduction (`2,263.52 MiB → 94.45 MiB`):** Dropping raw `index_keys` and 8-bit quantizing block summaries cut QSA RAM by **`2.12 GiB`** (`316.91 MiB → 94.45 MiB`), holding total peak memory almost flat across `90,000` tokens (`16.517 GiB` @ 10K → `16.661 GiB` @ 100K) while recalling the token-0 needle verbatim.
 
+---
+
+## Round 14 — 1:1 Quality Parity: Fused Exact `bf16` Indexer & Group-Wise Asymmetric `uint8` (Intact VLM, `oQ2.5e-mtp`)
+
+Focused on **1:1 output quality parity** while keeping the Round 9–13 throughput and utilization gains (`python/mlx_qwen4_ssd.py`, `python/test_qwen4_ssd.py`):
+1. **Fused Exact `bfloat16` Metal Indexer Kernel (`_qsa_index_score_fused_bf16_kernel` / `score_compact_index_blocks_fused`):** 32-lane SIMDgroup coalesced `bfloat16` load + exact `float32` dot + `simd_sum` + fused `ReLU` + head sum + `* inv_sqrt_d`, avoiding full-history `float32` key materialization for `seq_len <= 8` while remaining bit-exact (`< 1e-4` diff, `100%` identical `selected_blocks`).
+2. **Quality-First Preset Defaults:** `index_quant_bits=16` (exact indexer) is now the default across `MFlashSsdConfig.exact`, `.int8_fast`, and `.int4_turbo` (`index_quant_bits=8` remains opt-in); `MFlashSsdConfig.exact` now enables `gpu_direct_hit=True, async_prefetch=True, compact_indexer=True` by default.
+3. **Group-Wise Asymmetric `uint8` (`quant_bits=8`, `MFlashSsdConfig.int8_fast`):** Upgraded from per-token symmetric `int8` to configurable group-wise asymmetric `uint8` (`kv_group_size=32` default in `int8_fast`, power-of-2 `>= 8` dividing `head_dim`, vectorized `uchar4` + `sc32` + `uint4` 16-byte stores across all 4 Metal `_i8_kernel`s and CPU miss fallback, with `kv_group_size` validation in `restore_metadata`).
+
+Measured on intact `Qwen4-35B-A3B-oQ2.5e-mtp` (`13.519 GiB` active, `mx.set_wired_limit=16.50 GiB`, `max_new_tokens=64`, 50 ms `ioreg` GPU sampling):
+
+### Part A — `8,192` Tokens Chat-Templated Needle (vs. Native Full-RAM `bf16`)
+
+| Scenario (`pool`) | Prefill | Decode Overall / Steady / Tail-32 | GPU Util (Mean / P95 / Max) | QSA RAM / SSD / Peak | Hits / Misses / Evict | First-Logit Max Diff | Token Parity / Recall |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`ram_ref_8k` (`bf16` RAM ref)** | `497.7 tok/s` | `30.60` / `31.65` / `30.80 tok/s` | `78.6%` / `90.7%` / `99%` | `190.51M` / `0.0M` / `14.977G` | `0` / `0` / `0` | `—` | `64/64 (ref)` |
+| **`exact_bf16_8k` (`256M`, `q16, idx16`)** | **`550.9 tok/s`** | `33.41` / **`33.78`** / **`34.10 tok/s`** | `81.1%` / **`94.0%`** / `96%` | **`5.33M`** (`35.7×`) / `161.09M` / `15.971G` | `87,040` / **`0`** / **`0`** | **`0.0`** | **`41/64`** *(exact 41t answer + EOS; diverged after EOS)*, **`needle_ok=True`** |
+| **`u8_g32_8k` (`128M`, `q8, gs32, idx16`)** | `543.8 tok/s` | `33.53` / `33.97` / `35.39 tok/s` | `82.8%` / `95.8%` / `96%` | `15.55M` / `80.47M` / `16.116G` | `43,520` / `0` / `0` | `2.40625` | `5/64` *(Markdown table w/ `amber-lynx-731`)* |
+| **`u8_g64_8k` (`128M`, `q8, gs64, idx16`)** | `560.0 tok/s` | `40.85` / `41.22` / `39.94 tok/s` | `89.3%` / `95.0%` / `95%` | `10.52M` / `80.47M` / `15.997G` | `43,520` / `0` / `0` | `3.21875` | `0/64`, **`needle_ok=True`** |
+| **`u4_g32_8k` (`128M`, `q4, gs32, idx16`)** | `550.3 tok/s` | `37.18` / `44.06` / `43.85 tok/s` | `80.0%` / `95.0%` / `97%` | `15.84M` / `40.16M` / `15.996G` | `21,760` / `0` / `0` | `3.35938` | `5/64` *(Markdown table w/ `amber-lynx-731`)* |
+
+### Part B — `32,768` Tokens Prose (vs. Exact `bf16` `672 MiB`)
+
+| Scenario (`pool`) | Prefill | Decode Overall / Steady / Tail-32 | GPU Util (Mean / P95 / Max) | QSA RAM / SSD / Peak | Hits / Misses / Evict | First-Logit Max Diff | Token Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`exact_bf16_32k_672m` (`672M`, `q16, idx16`)** | `504.1 tok/s` | `36.15` / **`36.55`** / **`38.74 tok/s`** | `84.7%` / **`95.9%`** / **`97%`** | `20.33M` / `641.09M` / `16.575G` | `1,272,100` / **`0`** / **`0`** | `—` | `64/64 (ref)` |
+| **`exact_bf16_32k_512m` (`512M`, `q16, idx16`, S3-FIFO)** | `482.0 tok/s` | `32.60` / **`33.24`** / **`33.62 tok/s`** | `74.3%` / `80.8%` / `90%` | `20.33M` / `641.09M` / `16.956G` | `1,380,316` / `126,841` / `135,103` | **`0.0`** | **`64/64`** *(`6×` faster vs R8 `bf16` `5.5 tok/s`)* |
+| **`u8_g32_32k_512m` (`512M`, `q8, gs32, idx16`)** | **`504.6 tok/s`** | **`41.77`** / **`42.07`** / **`43.44 tok/s`** | **`91.7%`** / **`95.0%`** / `95%` | `60.55M` / `320.47M` / `16.842G` | `650,504` / **`0`** / **`0`** | `1.5625` | **`62/64`** |
+| **`u8_g32_32k_256m` (`256M`, `q8, gs32, idx16`, spill)** | `487.3 tok/s` | `12.96` / `16.99` / `17.74 tok/s` | `47.0%` / `75.7%` / `90%` | `60.55M` / `320.47M` / `16.627G` | `755,496` / `73,512` / `77,638` | `1.5625` | `62/64` |
+
+

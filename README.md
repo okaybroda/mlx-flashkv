@@ -14,10 +14,10 @@ A Mac-native split-phase NVMe SSD KV-cache offloading engine for **Apple Silicon
    - Completed 16 KiB KV pages (8 tokens in `bf16`, 16 tokens in `int8`, 32 tokens in `int4`) populate the hot pool immediately and flush asynchronously via E-core `BackgroundWritePool` with writeback slot pinning (`write_blocks_warm`).
    - Frequency-aware S3-FIFO / second-chance eviction keeps recurring hot blocks resident ahead of one-hit scans (`2.2×–2.9×` fewer misses under 32K SSD spill).
 3. **Configurable Quantization & Fast-Path Dispatch (`MFlashSsdConfig`)**:
-   - **`quant_bits=16` (`MFlashSsdConfig.exact`)**: Bit-exact `bfloat16` SSD pages matching native `QSAKVCache`.
-   - **`quant_bits=8` (`MFlashSsdConfig.int8_fast`)**: Per-token symmetric `int8` SSD pages + vectorized 16-byte `uint4` Metal dequant-gather kernels, halving SSD usage and doubling hot-pool capacity.
+   - **`quant_bits=16` (`MFlashSsdConfig.exact`)**: Bit-exact `bfloat16` SSD pages matching native `QSAKVCache` with fused exact `bfloat16` Metal indexer (`_qsa_index_score_fused_bf16_kernel`), `gpu_direct_hit=True`, `async_prefetch=True`, and `compact_indexer=True` enabled by default (`diff=0.0`, `33.6–38.7 tok/s` at `32K`).
+   - **`quant_bits=8` (`MFlashSsdConfig.int8_fast`)**: Configurable group-wise asymmetric `uint8` (`kv_group_size=32` default in `int8_fast`) SSD pages + vectorized `uchar4`/`uint4` Metal dequant-gather kernels, halving SSD usage and doubling hot-pool capacity (`42.07–43.44 tok/s`, `62/64` exact match vs `bf16` at `32K`).
    - **`quant_bits=4` (`MFlashSsdConfig.int4_turbo`)**: Configurable asymmetric group-wise 4-bit SSD pages (`kv_group_size=32|64|128|256`, default `64`) + vectorized `uint4` Metal dequant-gather kernels and zero-pad direct tail gather, cutting SSD footprint `4×` vs `bf16` (`2×` vs `int8`) so `32K` fits inside `256 MiB` and **`100K` (`488.4 MiB`) fits inside `512 MiB` with `0` evictions**.
-   - **`compact_indexer=True, index_quant_bits=8|16`**: Evicts summarized raw `index_keys`/`index_position_ids` (keeping `<= 64` tail tokens for `trim()`) and optionally 8-bit quantizes block summaries for `mx.quantized_matmul` (`24×` QSA RAM reduction at 100K: `94.45 MiB` vs `2,263.52 MiB`).
+   - **`compact_indexer=True, index_quant_bits=16|8`**: Evicts summarized raw `index_keys`/`index_position_ids` (keeping `<= 64` tail tokens for `trim()`); `index_quant_bits=16` (exact fused `bf16` Metal kernel) is now the default across all presets, while `index_quant_bits=8` remains opt-in (`mx.quantized_matmul`, `24×` QSA RAM reduction at `100K`: `94.45 MiB` vs `2,263.52 MiB`).
    - **`gpu_direct_hit=True`**: Skips CPU/Rust FFI sync on the GPU when `eviction_count() == 0` (zero per-layer `mx.eval()` barriers). Once evictions begin (`eviction_count() > 0`), decode seamlessly transitions to a Rust-maintained unified-memory `block_to_slot` LUT (`mlx_block_to_slot`), O(1) `ensure_qsa_resident` residency checks overlapped with GPU QKV+RoPE execution, dynamic Metal gather kernels, and whole-token adaptive optimistic zero-sync decode with rollback protection.
    - **`async_prefetch=True`**: Zero-NumPy next-layer SSD block prefetch (`prefetch_qsa_raw`) overlapped asynchronously with current-layer Metal gather and DeltaNet execution under SSD spill.
    - **`ple_cache_rows=65536`**: Caches hot mmap'd Qwen4 Per-Layer Embedding (PLE) rows in RAM across prefill and decode.
@@ -75,7 +75,7 @@ lm = model.language_model
 
 # Choose bit-exact bf16, 2x-capacity int8, or 4x-capacity int4 preset:
 # Use hot_pool_mib=128 (or 256/512 with wired_limit=16.5 GiB) for intact oQ2.5e-mtp VLM on 24 GiB Macs
-# cfg = MFlashSsdConfig.exact("/tmp/qwen4_kv.mflashkv", hot_pool_mib=128, gpu_direct_hit=True)
+# cfg = MFlashSsdConfig.exact("/tmp/qwen4_kv.mflashkv", hot_pool_mib=512)
 # cfg = MFlashSsdConfig.int8_fast("/tmp/qwen4_kv.mflashkv", hot_pool_mib=512)
 cfg = MFlashSsdConfig.int4_turbo("/tmp/qwen4_kv.mflashkv", hot_pool_mib=256, kv_group_size=64)
 
@@ -95,10 +95,10 @@ finally:
 
 | Option | Default | Description |
 |---|---:|---|
-| `quant_bits` | `16` | `16` (`bfloat16`, bit-exact), `8` (symmetric `int8`, `2×` capacity), or `4` (asymmetric group-wise `int4`, `4×` capacity) |
-| `kv_group_size` | `64` | Group size for `quant_bits=4` asymmetric quantization (power of 2 dividing `head_dim`: `32 \| 64 \| 128 \| 256`) |
+| `quant_bits` | `16` | `16` (`bfloat16`, bit-exact), `8` (group-wise asymmetric `uint8`, `2×` capacity), or `4` (asymmetric group-wise `int4`, `4×` capacity) |
+| `kv_group_size` | `64` | Group size for `quant_bits=8` (default `32` in `int8_fast`) and `quant_bits=4` (default `64` in `int4_turbo`), power of 2 `>= 8` dividing `head_dim` |
 | `compact_indexer` | `True` | Evict summarized raw indexer keys/positions, keeping only a `<= 64`-token rollback tail |
-| `index_quant_bits` | `16` | Index summary precision: `16` (`bfloat16`, bit-exact) or `8` (`mx.quantized_matmul`, `24×` total QSA RAM reduction at `100K`; default `8` in `int4_turbo`) |
+| `index_quant_bits` | `16` | Index summary precision: `16` (default across all presets; fused exact `bf16` Metal kernel) or `8` (opt-in `mx.quantized_matmul`, `24×` total QSA RAM reduction at `100K`) |
 | `warm_writes` | `True` | Populate hot LRU pool directly when flushing new pages to SSD |
 | `gpu_direct_hit` | `False` | Bypass CPU/Rust FFI sync via direct GPU page-to-slot table while `eviction_count == 0` |
 | `sparse_prefill` | `True` | Compact prior SSD KV blocks during chunked prefill (`< 90%` selected blocks) |
@@ -113,6 +113,9 @@ finally:
 |---|---|---:|---:|---|---|---|
 | Exact `bf16` + GPU-Direct | `oQ2.5e-mtp` (`128M`, `quant_bits=16, gpu_direct_hit=True`) | `4,096` | `505.7` / **`42.1 tok/s` (`112.3%` RAM)** | `12.89 MiB` vs `97.75 MiB` | `15.84 GiB` | `32/32` exact greedy tokens (`diff=0.00000`) |
 | Compact `int8` + GPU-Direct | `oQ2.5e-mtp` (`128M`, `quant_bits=8, gpu_direct_hit=True`) | `8,192` | `504.4–546.9` / **`41.41–43.0 tok/s`** (`92.6%` mean GPU) | `26.33 MiB` vs `190.41 MiB` (`7.2×`) | `15.85 GiB` | `needle_ok=True` (`"copper-falcon-492"`, `"418 Hz"`) |
+| **8K Exact `bf16` vs RAM** | `oQ2.5e-mtp` intact VLM (`exact`, `256M`, `idx16`) | `8,192` | **`550.9` / `33.78–34.10 tok/s`** *(vs `31.65` RAM)* | **`5.33 MiB` vs `190.51 MiB` (`35.7×`)** | `15.97 GiB` | **`diff=0.0`** *(exact answer + EOS, `needle_ok=True`)* |
+| **32K Exact `bf16`** | `oQ2.5e-mtp` intact VLM (`exact`, `672M` / `512M` spill) | **`32,768`** | `504.1` / **`36.55–38.74 tok/s`** (`95.9%` P95 GPU) · `482.0` / **`33.24–33.62`** (`512M`) | `20.33 MiB` QSA (`0` evict @ `672M`, `641.09M` SSD) | `16.58–16.96 GiB` | **`64/64` exact (`diff=0.0`)** |
+| **32K `u8_g32` GPU-Direct (`512M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, `gs=32, idx=16`) | **`32,768`** | **`504.6` / `42.07–43.44 tok/s` (`91.7%` mean / `95.0%` P95 GPU)** | `60.55 MiB` QSA (`0` misses/evict, `320.47M` SSD) | `16.84 GiB` | **`62/64` exact vs `bf16`** (`diff=1.5625`) |
 | **32K SSD Spill (`128M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast, async_prefetch=True`) | **`32,768`** | `463.8` / **`26.30 tok/s`** (`66.0%` mean / `91%` max GPU) | `545K` misses / `557K` evictions (`320 MiB` SSD) | **`16.34 GiB`** | `64/64` exact greedy match (`needle_ok=True` in Round 8) |
 | **32K Moderate Spill (`256M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, dynamic `mlx_b2s`) | **`32,768`** | `483.7` / **`31.38–31.45 tok/s`** (`73.4%` mean / `90%` max GPU) | `206K` misses / `210K` evictions (`630` dynamic calls) | **`16.71 GiB`** | `64/64` exact greedy match vs `512M` reference |
 | **32K GPU-Direct (`512M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, wired `16.5G`) | **`32,768`** | **`516.5` / `40.79–41.43 tok/s` (`93.3%` mean GPU)** | `0` misses (`646,980` hits, `320 MiB` in `512M` pool) | **`15.60–16.35 GiB`** | `64/64` exact greedy match; `29.1 tok/s` (`88.0%` GPU) w/ MTP |
