@@ -405,3 +405,27 @@ Measured on intact `Qwen4-35B-A3B-oQ2.5e-mtp` (`13.519 GiB` active, `quant_bits=
   1. **`256 MiB` pool eliminates all SSD evictions (`210K → 0`):** Because `32K` KV shrinks from `320.0 MiB` (`int8`) to `160.16 MiB` (`int4`), the entire `32K` KV cache stays resident inside `256 MiB`, raising steady decode from `31.38 → 38.00 tok/s` (`31.45 → 38.92 tok/s` tail-32, **+21–24%**) and mean GPU utilization from **`73.4% → 89.6%`** (`97%` max).
   2. **`128 MiB` heavy-spill pool (`557K → 119.5K` evictions):** Under forced spill, `4`-bit doubles tokens per page (`32` vs `16`) and cuts evictions **`4.7×`**, lifting steady decode from `26.30 → 30.78 tok/s` (**+17.0%**) and mean GPU utilization from **`66.0% → 74.6%`** (`91%` max), with **`64/64` token parity** and exact 32K needle recall (`"amber-lynx-731"`, `"418 Hz"`).
 
+---
+
+## Round 12 — Frequency-Aware S3-FIFO Eviction, Vectorized `uint4` Metal Stores & Async Write-Through (Intact VLM, `oQ2.5e-mtp`)
+
+Implemented three targeted throughput & hit-rate optimizations across Rust and Metal (`src/cache.rs`, `src/lib.rs`, `python/mlx_qwen4_ssd.py`):
+1. **Frequency-Aware S3-FIFO / Second-Chance Eviction (`src/cache.rs`):** Probationary one-hit pages (`freq=0`) are evicted ahead of recurring hot blocks (`freq=1..3` with up to 512 tail second-chance checks), paired with zero-NumPy cross-layer Rust prefetch (`prefetch_qsa_raw`) and zero-bubble `mx.async_eval(*overlap_arrays)` scheduling.
+2. **Vectorized 16-Byte `uint4` Metal Dequant Stores + Zero-Pad Direct Tail Gather (`python/mlx_qwen4_ssd.py`):** Replaced scalar `bfloat16` stores with packed `uint4` writes across all `int4` and `int8` Metal kernels (plus 32-bit `scale/bias` loads in `int4`), and passed `tail_len` in `limits` to gather contiguous `tail_k`/`tail_v` directly without per-layer `mx.pad`.
+3. **Async Write-Through (`write_blocks_warm`, `src/lib.rs`):** Single-wave warm writes pin pool slots (`begin_writeback`) and dispatch `F_NOCACHE` `pwrite` asynchronously on the E-core `BackgroundWritePool`, draining lazily on eviction collision or checkpoint.
+
+Measured on intact `Qwen4-35B-A3B-oQ2.5e-mtp` (`13.519 GiB` active, `ple_cache_rows=65536`, `async_prefetch=True`, `mx.set_wired_limit=16.50 GiB`, `max_new_tokens=64`, 50 ms `ioreg` GPU sampling):
+
+| Scenario (`pool`) | Context | Prefill Speed | Decode Overall / Steady / Tail-32 | GPU Util (Mean / P95 / Max) | QSA RAM / SSD / Peak | Hits / Misses / Evict | Recall / Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Prose `int4` GPU-Direct (`256 MiB`)** | `32,768` | **`517.3 tok/s`** | `36.73` / **`38.26`** / **`40.65 tok/s`** | `87.2%` / **`95.0%`** / `96%` | `122.07M` / `160.16M` / **`15.366G`** | `330,099` / **`0`** / **`0`** | `—` |
+| **Prose `int4` Spill (`128 MiB`)** | `32,768` | **`515.7 tok/s`** | `27.28` / **`31.73`** / **`31.63 tok/s`** | `64.6%` / `79.5%` / `92%` | `122.07M` / `160.16M` / `16.368G` | `433,614` / **`40,699`** / **`42,757`** | `91.4%` hit (`2.89×` fewer misses vs R11) |
+| **Prose `int8` Spill (`128 MiB`)** | `32,768` | `466.1 tok/s` | `22.23` / `22.85` / `24.95 tok/s` | `64.4%` / `76.0%` / `92%` | `104.24M` / `320.47M` / `16.232G` | `348,172` / `479,480` / `491,798` | `-65.5K` misses (`+23.2%` hits vs R10) |
+| **Needle `int4` Spill (`128 MiB`)** | `32,750` | `434.1 tok/s` | `25.85` / `26.24` / **`27.33 tok/s`** | `68.2%` / `80.0%` / `92%` | `121.66M` / `160.16M` / `16.233G` | `431,055` / **`53,982`** / **`56,040`** | **`needle_ok=True`** (`88.9%` hit, `2.24×` fewer misses) |
+
+- **Comparison vs. Rounds 10 & 11:**
+  1. **`256 MiB` `int4_turbo` (`0` evictions):** Tail-32 decode rose from `38.92 → 40.65 tok/s` (`95.0%` p95 / `96%` max GPU) at **`15.366 GiB`** peak MLX memory, matching the `512 MiB` `int8` ceiling (`40.79 tok/s`) with half the pool RAM.
+  2. **`128 MiB` `int4_turbo` SSD spill:** Frequency-aware S3-FIFO eviction slashed misses **`2.89×`** on prose (`117,464 → 40,699`, boosting hit rate `75.2% → 91.4%`, prefill `498.7 → 515.7 tok/s`, steady decode `30.78 → 31.73 tok/s`) and **`2.24×`** on 32K needle (`120,890 → 53,982`, tail-32 `24.90 → 27.33 tok/s`, **+9.8%**), preserving exact recall (`"amber-lynx-731"`, `"418 Hz"`).
+  3. **`128 MiB` `int8_fast` heavy spill:** Cut misses by `65,515` (`544,995 → 479,480`, **`+23.2%`** cache hits vs Round 10's pure LRU).
+
+

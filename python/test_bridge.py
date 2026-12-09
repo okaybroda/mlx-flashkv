@@ -148,7 +148,15 @@ def main() -> None:
                 assert eng.eviction_count() > 0
                 live_count = int(np.sum(b2s_lut != 0xFFFFFFFF))
                 assert live_count == CACHE_SLOTS, f"expected {CACHE_SLOTS} live b2s slots, got {live_count}"
-                print("Phase 4 (attach_block_to_slot + ensure_qsa_resident + eviction invalidation) OK")
+                pf_raw = eng.prefetch_qsa_raw(
+                    np.asarray([0, 4, 8, -1, 999], dtype=np.int32),
+                    pages_64,
+                    ssd_page_count=64,
+                    qsa_per_page=4,
+                )
+                eng.finish_reads()
+                assert pf_raw >= 0
+                print("Phase 4 (attach_block_to_slot + ensure_qsa_resident + prefetch_qsa_raw + eviction invalidation) OK")
     finally:
         if db_path.exists():
             db_path.unlink()

@@ -21,6 +21,7 @@ struct SlotNode {
     next: usize,
     pinned_epoch: u64,
     writeback_pinned: bool,
+    freq: u8,
 }
 
 /// Exact-LRU hot cache planner modeled after MFlashKV's global HBM pool.
@@ -52,6 +53,7 @@ impl LruCachePlanner {
                 next: if i + 1 == capacity_slots { tail } else { i + 1 },
                 pinned_epoch: 0,
                 writeback_pinned: false,
+                freq: 0,
             });
         }
         nodes.push(SlotNode {
@@ -60,6 +62,7 @@ impl LruCachePlanner {
             next: 0,
             pinned_epoch: 0,
             writeback_pinned: false,
+            freq: 0,
         }); // head (MRU)
         nodes.push(SlotNode {
             block_id: None,
@@ -67,6 +70,7 @@ impl LruCachePlanner {
             next: tail,
             pinned_epoch: 0,
             writeback_pinned: false,
+            freq: 0,
         }); // tail (LRU)
 
         Self {
@@ -128,6 +132,7 @@ impl LruCachePlanner {
                 self.nodes[slot].block_id = None;
                 self.nodes[slot].pinned_epoch = 0;
                 self.nodes[slot].writeback_pinned = false;
+                self.nodes[slot].freq = 0;
             }
             self.b2s_set(blk, u32::MAX);
         }
@@ -188,22 +193,59 @@ impl LruCachePlanner {
         self.nodes[first].prev = idx;
     }
 
+    #[inline]
+    fn evict_slot(&mut self, idx: usize) {
+        self.unlink(idx);
+        if let Some(old_blk) = self.nodes[idx].block_id.take() {
+            self.map.remove(&old_blk);
+            self.b2s_set(old_blk, u32::MAX);
+            self.eviction_count += 1;
+        }
+        self.nodes[idx].freq = 0;
+    }
+
+    /// Frequency-aware S3-FIFO / second-chance LRU slot reclamation:
+    /// one-hit probationary blocks (`freq == 0`) are evicted immediately, while
+    /// recurring blocks (`freq > 0`) decay and reinsert toward MRU (capped at 64 checks).
     fn claim_lru_slot(&mut self, protected_min_epoch: u64) -> Option<usize> {
         let mut cur = self.nodes[self.tail].prev;
-        while cur != self.head {
+        let max_reinserts = self.capacity.min(512);
+        let mut steps = 0usize;
+        let mut reinserts = 0usize;
+        let mut fallback: Option<(usize, u8)> = None;
+
+        while cur != self.head && steps < self.capacity {
+            let prev = self.nodes[cur].prev;
+            steps += 1;
             if !self.nodes[cur].writeback_pinned
                 && (self.nodes[cur].block_id.is_none()
                     || self.nodes[cur].pinned_epoch < protected_min_epoch)
             {
-                self.unlink(cur);
-                if let Some(old_blk) = self.nodes[cur].block_id.take() {
-                    self.map.remove(&old_blk);
-                    self.b2s_set(old_blk, u32::MAX);
-                    self.eviction_count += 1;
+                if self.nodes[cur].block_id.is_none() || self.nodes[cur].freq == 0 {
+                    self.evict_slot(cur);
+                    return Some(cur);
                 }
-                return Some(cur);
+                if reinserts < max_reinserts {
+                    self.nodes[cur].freq -= 1;
+                    self.unlink(cur);
+                    self.push_mru(cur);
+                    reinserts += 1;
+                    let f = self.nodes[cur].freq;
+                    if fallback.map_or(true, |(_, bf)| f < bf) {
+                        fallback = Some((cur, f));
+                    }
+                } else {
+                    let victim = fallback.map(|(idx, _)| idx).unwrap_or(cur);
+                    self.evict_slot(victim);
+                    return Some(victim);
+                }
             }
-            cur = self.nodes[cur].prev;
+            cur = prev;
+        }
+
+        if let Some((victim, _)) = fallback {
+            self.evict_slot(victim);
+            return Some(victim);
         }
         None
     }
@@ -236,6 +278,7 @@ impl LruCachePlanner {
                 self.unlink(idx);
                 self.push_mru(idx);
                 self.nodes[idx].pinned_epoch = cur_epoch;
+                self.nodes[idx].freq = self.nodes[idx].freq.saturating_add(1).min(3);
                 let slot = idx as u32;
                 seen_this_step.insert(blk, slot);
                 ops.push(CacheOp::Hit { slot });
@@ -246,6 +289,7 @@ impl LruCachePlanner {
                     .ok_or("all cache slots are pinned by active in-flight waves")?;
                 self.nodes[idx].block_id = Some(blk);
                 self.nodes[idx].pinned_epoch = cur_epoch;
+                self.nodes[idx].freq = 0;
                 self.push_mru(idx);
                 self.map.insert(blk, idx);
                 let slot = idx as u32;
@@ -271,7 +315,7 @@ impl LruCachePlanner {
             return Vec::new();
         }
         let protected_min_epoch = if self.capacity >= 256 {
-            self.epoch.saturating_sub(1)
+            self.epoch.saturating_sub(2)
         } else {
             self.epoch
         };
@@ -289,9 +333,66 @@ impl LruCachePlanner {
             };
             self.nodes[idx].block_id = Some(blk);
             self.nodes[idx].pinned_epoch = self.epoch;
+            self.nodes[idx].freq = 0;
             self.push_mru(idx);
             self.map.insert(blk, idx);
             misses.push((blk, idx as u32));
+        }
+        misses
+    }
+
+    /// Zero-NumPy opportunistic prefetch planner directly from raw QSA block IDs.
+    pub fn plan_prefetch_raw_qsa(
+        &mut self,
+        raw_qsa_ids: &[i32],
+        layer_ssd_pages: &[u64],
+        qsa_per_page: usize,
+        cap_blocks: u64,
+    ) -> Vec<(u64, u32)> {
+        if qsa_per_page == 0 || raw_qsa_ids.is_empty() || layer_ssd_pages.is_empty() {
+            return Vec::new();
+        }
+        let Some(max_qsa) = layer_ssd_pages.len().checked_mul(qsa_per_page) else {
+            return Vec::new();
+        };
+        let protected_min_epoch = if self.capacity >= 256 {
+            self.epoch.saturating_sub(2)
+        } else {
+            self.epoch
+        };
+        let max_fetch = (self.capacity / 4).max(1);
+        let has_b2s = !self.b2s_ptr.is_null() && self.b2s_len > 0;
+        let mut misses = Vec::new();
+
+        for &q in raw_qsa_ids {
+            if misses.len() >= max_fetch {
+                break;
+            }
+            if q < 0 || (q as usize) >= max_qsa {
+                continue;
+            }
+            let gid = layer_ssd_pages[(q as usize) / qsa_per_page];
+            if gid >= cap_blocks {
+                continue;
+            }
+            if has_b2s && (gid as usize) < self.b2s_len {
+                let s = unsafe { *self.b2s_ptr.add(gid as usize) };
+                if s != u32::MAX {
+                    continue;
+                }
+            }
+            if self.map.contains_key(&gid) {
+                continue;
+            }
+            let Some(idx) = self.claim_lru_slot(protected_min_epoch) else {
+                break;
+            };
+            self.nodes[idx].block_id = Some(gid);
+            self.nodes[idx].pinned_epoch = self.epoch;
+            self.nodes[idx].freq = 0;
+            self.push_mru(idx);
+            self.map.insert(gid, idx);
+            misses.push((gid, idx as u32));
         }
         misses
     }
@@ -341,6 +442,7 @@ impl LruCachePlanner {
                         self.unlink(idx);
                         self.push_mru(idx);
                         self.nodes[idx].pinned_epoch = cur_epoch;
+                        self.nodes[idx].freq = self.nodes[idx].freq.saturating_add(1).min(3);
                         hits += 1;
                     }
                     continue;
@@ -352,6 +454,7 @@ impl LruCachePlanner {
                     self.unlink(idx);
                     self.push_mru(idx);
                     self.nodes[idx].pinned_epoch = cur_epoch;
+                    self.nodes[idx].freq = self.nodes[idx].freq.saturating_add(1).min(3);
                     hits += 1;
                 }
                 continue;
@@ -365,6 +468,7 @@ impl LruCachePlanner {
                 .ok_or("all cache slots are pinned by active in-flight waves")?;
             self.nodes[idx].block_id = Some(gid);
             self.nodes[idx].pinned_epoch = cur_epoch;
+            self.nodes[idx].freq = 0;
             self.push_mru(idx);
             self.map.insert(gid, idx);
             misses.push((gid, idx as u32));

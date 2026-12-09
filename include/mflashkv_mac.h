@@ -149,6 +149,15 @@ int32_t mfk_engine_write_blocks_warm(
 
 uint64_t mfk_engine_eviction_count(const void* engine);
 
+int32_t mfk_engine_prefetch_qsa_raw(
+    void* engine,
+    const int32_t* raw_qsa_ids,
+    uint32_t raw_count,
+    const uint64_t* layer_ssd_pages,
+    uint32_t ssd_page_count,
+    uint32_t qsa_per_page,
+    uint32_t* out_submitted);
+
 int32_t mfk_engine_checkpoint(void* engine, int32_t full_fsync);
 int32_t mfk_engine_stats(const void* engine, MfkEngineStats* out_stats);
 

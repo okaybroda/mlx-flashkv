@@ -338,18 +338,34 @@ def _qsa_pool_dequant_blocks_i8_kernel():
         float sk = float(scales[s_base]);
         float sv = float(scales[s_base + NUM_KV_HEADS * 16]);
 
-        uint2 rk = p2[in_off];
-        uint2 rv = p2[in_off + kv_stride2];
-        char4 k0 = as_type<char4>(rk.x), k1 = as_type<char4>(rk.y);
-        char4 v0 = as_type<char4>(rv.x), v1 = as_type<char4>(rv.y);
+        uint rk_lo = p2[in_off].x, rk_hi = p2[in_off].y;
+        uint rv_lo = p2[in_off + kv_stride2].x, rv_hi = p2[in_off + kv_stride2].y;
+        char4 k0 = as_type<char4>(rk_lo), k1 = as_type<char4>(rk_hi);
+        char4 v0 = as_type<char4>(rv_lo), v1 = as_type<char4>(rv_hi);
 
-        uint out_base = (((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d) * 8;
-        for (int j = 0; j < 4; ++j) {
-            out_k[out_base + j]     = static_cast<T_OUT>(float(k0[j]) * sk);
-            out_k[out_base + 4 + j] = static_cast<T_OUT>(float(k1[j]) * sk);
-            out_v[out_base + j]     = static_cast<T_OUT>(float(v0[j]) * sv);
-            out_v[out_base + 4 + j] = static_cast<T_OUT>(float(v1[j]) * sv);
-        }
+        uint4 vk, vv;
+        vk.x = uint(as_type<ushort>(static_cast<T_OUT>(float(k0[0]) * sk)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(k0[1]) * sk))) << 16);
+        vk.y = uint(as_type<ushort>(static_cast<T_OUT>(float(k0[2]) * sk)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(k0[3]) * sk))) << 16);
+        vk.z = uint(as_type<ushort>(static_cast<T_OUT>(float(k1[0]) * sk)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(k1[1]) * sk))) << 16);
+        vk.w = uint(as_type<ushort>(static_cast<T_OUT>(float(k1[2]) * sk)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(k1[3]) * sk))) << 16);
+        vv.x = uint(as_type<ushort>(static_cast<T_OUT>(float(v0[0]) * sv)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(v0[1]) * sv))) << 16);
+        vv.y = uint(as_type<ushort>(static_cast<T_OUT>(float(v0[2]) * sv)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(v0[3]) * sv))) << 16);
+        vv.z = uint(as_type<ushort>(static_cast<T_OUT>(float(v1[0]) * sv)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(v1[1]) * sv))) << 16);
+        vv.w = uint(as_type<ushort>(static_cast<T_OUT>(float(v1[2]) * sv)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(v1[3]) * sv))) << 16);
+
+        device uint4* ok4 = (device uint4*)out_k;
+        device uint4* ov4 = (device uint4*)out_v;
+        uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+        ok4[o4] = vk;
+        ov4[o4] = vv;
     """
     return mx.fast.metal_kernel(
         name="qsa_pool_dequant_blocks_i8",
@@ -386,13 +402,29 @@ def _qsa_pool_dequant_pages_i8_kernel():
         char4 k0 = as_type<char4>(rk.x), k1 = as_type<char4>(rk.y);
         char4 v0 = as_type<char4>(rv.x), v1 = as_type<char4>(rv.y);
 
-        uint out_base = (((h * n_pg + bi) * 16 + tok16) * VEC_D8 + vec_d) * 8;
-        for (int j = 0; j < 4; ++j) {
-            out_k[out_base + j]     = static_cast<T_OUT>(float(k0[j]) * sk);
-            out_k[out_base + 4 + j] = static_cast<T_OUT>(float(k1[j]) * sk);
-            out_v[out_base + j]     = static_cast<T_OUT>(float(v0[j]) * sv);
-            out_v[out_base + 4 + j] = static_cast<T_OUT>(float(v1[j]) * sv);
-        }
+        uint4 vk, vv;
+        vk.x = uint(as_type<ushort>(static_cast<T_OUT>(float(k0[0]) * sk)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(k0[1]) * sk))) << 16);
+        vk.y = uint(as_type<ushort>(static_cast<T_OUT>(float(k0[2]) * sk)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(k0[3]) * sk))) << 16);
+        vk.z = uint(as_type<ushort>(static_cast<T_OUT>(float(k1[0]) * sk)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(k1[1]) * sk))) << 16);
+        vk.w = uint(as_type<ushort>(static_cast<T_OUT>(float(k1[2]) * sk)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(k1[3]) * sk))) << 16);
+        vv.x = uint(as_type<ushort>(static_cast<T_OUT>(float(v0[0]) * sv)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(v0[1]) * sv))) << 16);
+        vv.y = uint(as_type<ushort>(static_cast<T_OUT>(float(v0[2]) * sv)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(v0[3]) * sv))) << 16);
+        vv.z = uint(as_type<ushort>(static_cast<T_OUT>(float(v1[0]) * sv)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(v1[1]) * sv))) << 16);
+        vv.w = uint(as_type<ushort>(static_cast<T_OUT>(float(v1[2]) * sv)))
+             | (uint(as_type<ushort>(static_cast<T_OUT>(float(v1[3]) * sv))) << 16);
+
+        device uint4* ok4 = (device uint4*)out_k;
+        device uint4* ov4 = (device uint4*)out_v;
+        uint o4 = ((h * n_pg + bi) * 16 + tok16) * VEC_D8 + vec_d;
+        ok4[o4] = vk;
+        ov4[o4] = vv;
     """
     return mx.fast.metal_kernel(
         name="qsa_pool_dequant_pages_i8",
@@ -416,7 +448,8 @@ def _qsa_pool_gather_direct_gpu_bf16_kernel():
         int qb = selected_blocks[bi];
         int n_ssd_qsa  = limits[0];
         int n_comp_qsa = limits[1];
-        uint out_off = ((h * k_cnt + bi) * 4 + tok) * VEC_D + vec_d;
+        uint tail_len  = uint(limits[2]);
+        uint out_off   = ((h * k_cnt + bi) * 4 + tok) * VEC_D + vec_d;
 
         device uint4* ok4 = (device uint4*)out_k;
         device uint4* ov4 = (device uint4*)out_v;
@@ -438,7 +471,7 @@ def _qsa_pool_gather_direct_gpu_bf16_kernel():
             uint t_tok = uint(qb - n_ssd_qsa) * 4 + tok;
             const device uint4* tk4 = (const device uint4*)tail_k_pad;
             const device uint4* tv4 = (const device uint4*)tail_v_pad;
-            uint toff = (h * 8 + t_tok) * VEC_D + vec_d;
+            uint toff = (h * tail_len + t_tok) * VEC_D + vec_d;
             ok4[out_off] = tk4[toff];
             ov4[out_off] = tv4[toff];
         } else {
@@ -468,7 +501,10 @@ def _qsa_pool_gather_direct_gpu_i8_kernel():
         int qb = selected_blocks[bi];
         int n_ssd_qsa  = limits[0];
         int n_comp_qsa = limits[1];
-        uint out_base = (((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d) * 8;
+        uint tail_len  = uint(limits[2]);
+        uint o4        = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+        device uint4* ok4 = (device uint4*)out_k;
+        device uint4* ov4 = (device uint4*)out_v;
 
         if (qb >= 0 && qb < n_ssd_qsa) {
             uint pid  = uint(qb) >> 2;
@@ -488,26 +524,33 @@ def _qsa_pool_gather_direct_gpu_i8_kernel():
             uint2 rv = p2[in_off + kv_stride2];
             char4 k0 = as_type<char4>(rk.x), k1 = as_type<char4>(rk.y);
             char4 v0 = as_type<char4>(rv.x), v1 = as_type<char4>(rv.y);
-            for (int j = 0; j < 4; ++j) {
-                out_k[out_base + j]     = static_cast<T_OUT>(float(k0[j]) * sk);
-                out_k[out_base + 4 + j] = static_cast<T_OUT>(float(k1[j]) * sk);
-                out_v[out_base + j]     = static_cast<T_OUT>(float(v0[j]) * sv);
-                out_v[out_base + 4 + j] = static_cast<T_OUT>(float(v1[j]) * sv);
-            }
+            uint4 vk, vv;
+            vk.x = uint(as_type<ushort>(static_cast<T_OUT>(float(k0[0]) * sk)))
+                 | (uint(as_type<ushort>(static_cast<T_OUT>(float(k0[1]) * sk))) << 16);
+            vk.y = uint(as_type<ushort>(static_cast<T_OUT>(float(k0[2]) * sk)))
+                 | (uint(as_type<ushort>(static_cast<T_OUT>(float(k0[3]) * sk))) << 16);
+            vk.z = uint(as_type<ushort>(static_cast<T_OUT>(float(k1[0]) * sk)))
+                 | (uint(as_type<ushort>(static_cast<T_OUT>(float(k1[1]) * sk))) << 16);
+            vk.w = uint(as_type<ushort>(static_cast<T_OUT>(float(k1[2]) * sk)))
+                 | (uint(as_type<ushort>(static_cast<T_OUT>(float(k1[3]) * sk))) << 16);
+            vv.x = uint(as_type<ushort>(static_cast<T_OUT>(float(v0[0]) * sv)))
+                 | (uint(as_type<ushort>(static_cast<T_OUT>(float(v0[1]) * sv))) << 16);
+            vv.y = uint(as_type<ushort>(static_cast<T_OUT>(float(v0[2]) * sv)))
+                 | (uint(as_type<ushort>(static_cast<T_OUT>(float(v0[3]) * sv))) << 16);
+            vv.z = uint(as_type<ushort>(static_cast<T_OUT>(float(v1[0]) * sv)))
+                 | (uint(as_type<ushort>(static_cast<T_OUT>(float(v1[1]) * sv))) << 16);
+            vv.w = uint(as_type<ushort>(static_cast<T_OUT>(float(v1[2]) * sv)))
+                 | (uint(as_type<ushort>(static_cast<T_OUT>(float(v1[3]) * sv))) << 16);
+            ok4[o4] = vk;
+            ov4[o4] = vv;
         } else if (qb >= n_ssd_qsa && qb < n_comp_qsa) {
             uint t_tok = uint(qb - n_ssd_qsa) * 4 + tok;
             const device uint4* tk4 = (const device uint4*)tail_k_pad;
             const device uint4* tv4 = (const device uint4*)tail_v_pad;
-            device uint4* ok4 = (device uint4*)out_k;
-            device uint4* ov4 = (device uint4*)out_v;
-            uint toff = (h * 16 + t_tok) * VEC_D8 + vec_d;
-            uint o4   = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+            uint toff = (h * tail_len + t_tok) * VEC_D8 + vec_d;
             ok4[o4] = tk4[toff];
             ov4[o4] = tv4[toff];
         } else {
-            device uint4* ok4 = (device uint4*)out_k;
-            device uint4* ov4 = (device uint4*)out_v;
-            uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
             ok4[o4] = uint4(0);
             ov4[o4] = uint4(0);
         }
@@ -543,6 +586,7 @@ def _qsa_pool_gather_dynamic_gpu_bf16_kernel():
         int n_ssd_qsa  = limits[0];
         int n_comp_qsa = limits[1];
         uint b2s_len   = uint(limits[2]);
+        uint tail_len  = uint(limits[3]);
         uint out_off   = ((h * k_cnt + bi) * 4 + tok) * VEC_D + vec_d;
 
         device uint4* ok4 = (device uint4*)out_k;
@@ -573,7 +617,7 @@ def _qsa_pool_gather_dynamic_gpu_bf16_kernel():
             uint t_tok = uint(qb - n_ssd_qsa) * 4 + tok;
             const device uint4* tk4 = (const device uint4*)tail_k_pad;
             const device uint4* tv4 = (const device uint4*)tail_v_pad;
-            uint toff = (h * 8 + t_tok) * VEC_D + vec_d;
+            uint toff = (h * tail_len + t_tok) * VEC_D + vec_d;
             ok4[out_off] = tk4[toff];
             ov4[out_off] = tv4[toff];
         } else {
@@ -615,7 +659,10 @@ def _qsa_pool_gather_dynamic_gpu_i8_kernel():
         int n_ssd_qsa  = limits[0];
         int n_comp_qsa = limits[1];
         uint b2s_len   = uint(limits[2]);
-        uint out_base  = (((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d) * 8;
+        uint tail_len  = uint(limits[3]);
+        uint o4        = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+        device uint4* ok4 = (device uint4*)out_k;
+        device uint4* ov4 = (device uint4*)out_v;
 
         uint is_miss = 0u;
         if (qb >= 0 && qb < n_ssd_qsa) {
@@ -625,9 +672,6 @@ def _qsa_pool_gather_dynamic_gpu_i8_kernel():
             uint slot = (gid < b2s_len) ? block_to_slot[gid] : 0xFFFFFFFFu;
             if (slot == 0xFFFFFFFFu) {
                 is_miss = 1u;
-                device uint4* ok4 = (device uint4*)out_k;
-                device uint4* ov4 = (device uint4*)out_v;
-                uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
                 ok4[o4] = uint4(0);
                 ov4[o4] = uint4(0);
             } else {
@@ -645,27 +689,34 @@ def _qsa_pool_gather_dynamic_gpu_i8_kernel():
                 uint2 rv = p2[in_off + kv_stride2];
                 char4 k0 = as_type<char4>(rk.x), k1 = as_type<char4>(rk.y);
                 char4 v0 = as_type<char4>(rv.x), v1 = as_type<char4>(rv.y);
-                for (int j = 0; j < 4; ++j) {
-                    out_k[out_base + j]     = static_cast<T_OUT>(float(k0[j]) * sk);
-                    out_k[out_base + 4 + j] = static_cast<T_OUT>(float(k1[j]) * sk);
-                    out_v[out_base + j]     = static_cast<T_OUT>(float(v0[j]) * sv);
-                    out_v[out_base + 4 + j] = static_cast<T_OUT>(float(v1[j]) * sv);
-                }
+                uint4 vk, vv;
+                vk.x = uint(as_type<ushort>(static_cast<T_OUT>(float(k0[0]) * sk)))
+                     | (uint(as_type<ushort>(static_cast<T_OUT>(float(k0[1]) * sk))) << 16);
+                vk.y = uint(as_type<ushort>(static_cast<T_OUT>(float(k0[2]) * sk)))
+                     | (uint(as_type<ushort>(static_cast<T_OUT>(float(k0[3]) * sk))) << 16);
+                vk.z = uint(as_type<ushort>(static_cast<T_OUT>(float(k1[0]) * sk)))
+                     | (uint(as_type<ushort>(static_cast<T_OUT>(float(k1[1]) * sk))) << 16);
+                vk.w = uint(as_type<ushort>(static_cast<T_OUT>(float(k1[2]) * sk)))
+                     | (uint(as_type<ushort>(static_cast<T_OUT>(float(k1[3]) * sk))) << 16);
+                vv.x = uint(as_type<ushort>(static_cast<T_OUT>(float(v0[0]) * sv)))
+                     | (uint(as_type<ushort>(static_cast<T_OUT>(float(v0[1]) * sv))) << 16);
+                vv.y = uint(as_type<ushort>(static_cast<T_OUT>(float(v0[2]) * sv)))
+                     | (uint(as_type<ushort>(static_cast<T_OUT>(float(v0[3]) * sv))) << 16);
+                vv.z = uint(as_type<ushort>(static_cast<T_OUT>(float(v1[0]) * sv)))
+                     | (uint(as_type<ushort>(static_cast<T_OUT>(float(v1[1]) * sv))) << 16);
+                vv.w = uint(as_type<ushort>(static_cast<T_OUT>(float(v1[2]) * sv)))
+                     | (uint(as_type<ushort>(static_cast<T_OUT>(float(v1[3]) * sv))) << 16);
+                ok4[o4] = vk;
+                ov4[o4] = vv;
             }
         } else if (qb >= n_ssd_qsa && qb < n_comp_qsa) {
             uint t_tok = uint(qb - n_ssd_qsa) * 4 + tok;
             const device uint4* tk4 = (const device uint4*)tail_k_pad;
             const device uint4* tv4 = (const device uint4*)tail_v_pad;
-            device uint4* ok4 = (device uint4*)out_k;
-            device uint4* ov4 = (device uint4*)out_v;
-            uint toff = (h * 16 + t_tok) * VEC_D8 + vec_d;
-            uint o4   = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+            uint toff = (h * tail_len + t_tok) * VEC_D8 + vec_d;
             ok4[o4] = tk4[toff];
             ov4[o4] = tv4[toff];
         } else {
-            device uint4* ok4 = (device uint4*)out_k;
-            device uint4* ov4 = (device uint4*)out_v;
-            uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
             ok4[o4] = uint4(0);
             ov4[o4] = uint4(0);
         }
@@ -716,22 +767,32 @@ def _qsa_pool_dequant_blocks_i4_kernel():
         uint grp   = vec_d >> GRP_SHIFT;
         uint s_k   = (((pid * (2 * NUM_KV_HEADS) + h) * 32 + tok32) * N_GROUPS + grp) * 2;
         uint s_v   = s_k + NUM_KV_HEADS * 32 * N_GROUPS * 2;
-        float sk = float(scales[s_k]);
-        float zk = float(scales[s_k + 1]);
-        float sv = float(scales[s_v]);
-        float zv = float(scales[s_v + 1]);
+        const device uint* sc32 = (const device uint*)scales;
+        uint skp = sc32[s_k >> 1];
+        uint svp = sc32[s_v >> 1];
+        float sk = float(as_type<T_OUT>(ushort(skp & 0xFFFFu)));
+        float zk = float(as_type<T_OUT>(ushort(skp >> 16)));
+        float sv = float(as_type<T_OUT>(ushort(svp & 0xFFFFu)));
+        float zv = float(as_type<T_OUT>(ushort(svp >> 16)));
 
         uint rk = p32[in_off];
         uint rv = p32[in_off + kv_stride32];
-        uint out_base = (((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d) * 8;
+        uint4 vk, vv;
         for (int j = 0; j < 4; ++j) {
             uint bk = (rk >> (8 * j)) & 0xFFu;
             uint bv = (rv >> (8 * j)) & 0xFFu;
-            out_k[out_base + 2 * j]     = static_cast<T_OUT>(float(bk & 0xFu) * sk + zk);
-            out_k[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bk >> 4) * sk + zk);
-            out_v[out_base + 2 * j]     = static_cast<T_OUT>(float(bv & 0xFu) * sv + zv);
-            out_v[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bv >> 4) * sv + zv);
+            uint k_lo = uint(as_type<ushort>(static_cast<T_OUT>(float(bk & 0xFu) * sk + zk)));
+            uint k_hi = uint(as_type<ushort>(static_cast<T_OUT>(float(bk >> 4) * sk + zk)));
+            vk[j] = k_lo | (k_hi << 16);
+            uint v_lo = uint(as_type<ushort>(static_cast<T_OUT>(float(bv & 0xFu) * sv + zv)));
+            uint v_hi = uint(as_type<ushort>(static_cast<T_OUT>(float(bv >> 4) * sv + zv)));
+            vv[j] = v_lo | (v_hi << 16);
         }
+        device uint4* ok4 = (device uint4*)out_k;
+        device uint4* ov4 = (device uint4*)out_v;
+        uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+        ok4[o4] = vk;
+        ov4[o4] = vv;
     """
     return mx.fast.metal_kernel(
         name="qsa_pool_dequant_blocks_i4",
@@ -762,22 +823,32 @@ def _qsa_pool_dequant_pages_i4_kernel():
         uint grp = vec_d >> GRP_SHIFT;
         uint s_k = (((bi * (2 * NUM_KV_HEADS) + h) * 32 + tok32) * N_GROUPS + grp) * 2;
         uint s_v = s_k + NUM_KV_HEADS * 32 * N_GROUPS * 2;
-        float sk = float(scales[s_k]);
-        float zk = float(scales[s_k + 1]);
-        float sv = float(scales[s_v]);
-        float zv = float(scales[s_v + 1]);
+        const device uint* sc32 = (const device uint*)scales;
+        uint skp = sc32[s_k >> 1];
+        uint svp = sc32[s_v >> 1];
+        float sk = float(as_type<T_OUT>(ushort(skp & 0xFFFFu)));
+        float zk = float(as_type<T_OUT>(ushort(skp >> 16)));
+        float sv = float(as_type<T_OUT>(ushort(svp & 0xFFFFu)));
+        float zv = float(as_type<T_OUT>(ushort(svp >> 16)));
 
         uint rk = p32[in_off];
         uint rv = p32[in_off + kv_stride32];
-        uint out_base = (((h * n_pg + bi) * 32 + tok32) * VEC_D8 + vec_d) * 8;
+        uint4 vk, vv;
         for (int j = 0; j < 4; ++j) {
             uint bk = (rk >> (8 * j)) & 0xFFu;
             uint bv = (rv >> (8 * j)) & 0xFFu;
-            out_k[out_base + 2 * j]     = static_cast<T_OUT>(float(bk & 0xFu) * sk + zk);
-            out_k[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bk >> 4) * sk + zk);
-            out_v[out_base + 2 * j]     = static_cast<T_OUT>(float(bv & 0xFu) * sv + zv);
-            out_v[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bv >> 4) * sv + zv);
+            uint k_lo = uint(as_type<ushort>(static_cast<T_OUT>(float(bk & 0xFu) * sk + zk)));
+            uint k_hi = uint(as_type<ushort>(static_cast<T_OUT>(float(bk >> 4) * sk + zk)));
+            vk[j] = k_lo | (k_hi << 16);
+            uint v_lo = uint(as_type<ushort>(static_cast<T_OUT>(float(bv & 0xFu) * sv + zv)));
+            uint v_hi = uint(as_type<ushort>(static_cast<T_OUT>(float(bv >> 4) * sv + zv)));
+            vv[j] = v_lo | (v_hi << 16);
         }
+        device uint4* ok4 = (device uint4*)out_k;
+        device uint4* ov4 = (device uint4*)out_v;
+        uint o4 = ((h * n_pg + bi) * 32 + tok32) * VEC_D8 + vec_d;
+        ok4[o4] = vk;
+        ov4[o4] = vv;
     """
     return mx.fast.metal_kernel(
         name="qsa_pool_dequant_pages_i4",
@@ -800,7 +871,10 @@ def _qsa_pool_gather_direct_gpu_i4_kernel():
         int qb = selected_blocks[bi];
         int n_ssd_qsa  = limits[0];
         int n_comp_qsa = limits[1];
-        uint out_base = (((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d) * 8;
+        uint tail_len  = uint(limits[2]);
+        uint o4        = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+        device uint4* ok4 = (device uint4*)out_k;
+        device uint4* ov4 = (device uint4*)out_v;
 
         if (qb >= 0 && qb < n_ssd_qsa) {
             uint pid  = uint(qb) >> 3;
@@ -817,34 +891,36 @@ def _qsa_pool_gather_direct_gpu_i4_kernel():
             uint grp   = vec_d >> GRP_SHIFT;
             uint s_k   = (((pid * (2 * NUM_KV_HEADS) + h) * 32 + tok32) * N_GROUPS + grp) * 2;
             uint s_v   = s_k + NUM_KV_HEADS * 32 * N_GROUPS * 2;
-            float sk = float(scales[s_k]);
-            float zk = float(scales[s_k + 1]);
-            float sv = float(scales[s_v]);
-            float zv = float(scales[s_v + 1]);
+            const device uint* sc32 = (const device uint*)scales;
+            uint skp = sc32[s_k >> 1];
+            uint svp = sc32[s_v >> 1];
+            float sk = float(as_type<T_OUT>(ushort(skp & 0xFFFFu)));
+            float zk = float(as_type<T_OUT>(ushort(skp >> 16)));
+            float sv = float(as_type<T_OUT>(ushort(svp & 0xFFFFu)));
+            float zv = float(as_type<T_OUT>(ushort(svp >> 16)));
             uint rk = p32[in_off];
             uint rv = p32[in_off + kv_stride32];
+            uint4 vk, vv;
             for (int j = 0; j < 4; ++j) {
                 uint bk = (rk >> (8 * j)) & 0xFFu;
                 uint bv = (rv >> (8 * j)) & 0xFFu;
-                out_k[out_base + 2 * j]     = static_cast<T_OUT>(float(bk & 0xFu) * sk + zk);
-                out_k[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bk >> 4) * sk + zk);
-                out_v[out_base + 2 * j]     = static_cast<T_OUT>(float(bv & 0xFu) * sv + zv);
-                out_v[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bv >> 4) * sv + zv);
+                uint k_lo = uint(as_type<ushort>(static_cast<T_OUT>(float(bk & 0xFu) * sk + zk)));
+                uint k_hi = uint(as_type<ushort>(static_cast<T_OUT>(float(bk >> 4) * sk + zk)));
+                vk[j] = k_lo | (k_hi << 16);
+                uint v_lo = uint(as_type<ushort>(static_cast<T_OUT>(float(bv & 0xFu) * sv + zv)));
+                uint v_hi = uint(as_type<ushort>(static_cast<T_OUT>(float(bv >> 4) * sv + zv)));
+                vv[j] = v_lo | (v_hi << 16);
             }
+            ok4[o4] = vk;
+            ov4[o4] = vv;
         } else if (qb >= n_ssd_qsa && qb < n_comp_qsa) {
             uint t_tok = uint(qb - n_ssd_qsa) * 4 + tok;
             const device uint4* tk4 = (const device uint4*)tail_k_pad;
             const device uint4* tv4 = (const device uint4*)tail_v_pad;
-            device uint4* ok4 = (device uint4*)out_k;
-            device uint4* ov4 = (device uint4*)out_v;
-            uint toff = (h * 32 + t_tok) * VEC_D8 + vec_d;
-            uint o4   = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+            uint toff = (h * tail_len + t_tok) * VEC_D8 + vec_d;
             ok4[o4] = tk4[toff];
             ov4[o4] = tv4[toff];
         } else {
-            device uint4* ok4 = (device uint4*)out_k;
-            device uint4* ov4 = (device uint4*)out_v;
-            uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
             ok4[o4] = uint4(0);
             ov4[o4] = uint4(0);
         }
@@ -879,7 +955,10 @@ def _qsa_pool_gather_dynamic_gpu_i4_kernel():
         int n_ssd_qsa  = limits[0];
         int n_comp_qsa = limits[1];
         uint b2s_len   = uint(limits[2]);
-        uint out_base  = (((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d) * 8;
+        uint tail_len  = uint(limits[3]);
+        uint o4        = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+        device uint4* ok4 = (device uint4*)out_k;
+        device uint4* ov4 = (device uint4*)out_v;
 
         uint is_miss = 0u;
         if (qb >= 0 && qb < n_ssd_qsa) {
@@ -889,9 +968,6 @@ def _qsa_pool_gather_dynamic_gpu_i4_kernel():
             uint slot = (gid < b2s_len) ? block_to_slot[gid] : 0xFFFFFFFFu;
             if (slot == 0xFFFFFFFFu) {
                 is_miss = 1u;
-                device uint4* ok4 = (device uint4*)out_k;
-                device uint4* ov4 = (device uint4*)out_v;
-                uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
                 ok4[o4] = uint4(0);
                 ov4[o4] = uint4(0);
             } else {
@@ -906,35 +982,37 @@ def _qsa_pool_gather_dynamic_gpu_i4_kernel():
                 uint grp   = vec_d >> GRP_SHIFT;
                 uint s_k   = (((pid * (2 * NUM_KV_HEADS) + h) * 32 + tok32) * N_GROUPS + grp) * 2;
                 uint s_v   = s_k + NUM_KV_HEADS * 32 * N_GROUPS * 2;
-                float sk = float(scales[s_k]);
-                float zk = float(scales[s_k + 1]);
-                float sv = float(scales[s_v]);
-                float zv = float(scales[s_v + 1]);
+                const device uint* sc32 = (const device uint*)scales;
+                uint skp = sc32[s_k >> 1];
+                uint svp = sc32[s_v >> 1];
+                float sk = float(as_type<T_OUT>(ushort(skp & 0xFFFFu)));
+                float zk = float(as_type<T_OUT>(ushort(skp >> 16)));
+                float sv = float(as_type<T_OUT>(ushort(svp & 0xFFFFu)));
+                float zv = float(as_type<T_OUT>(ushort(svp >> 16)));
                 uint rk = p32[in_off];
                 uint rv = p32[in_off + kv_stride32];
+                uint4 vk, vv;
                 for (int j = 0; j < 4; ++j) {
                     uint bk = (rk >> (8 * j)) & 0xFFu;
                     uint bv = (rv >> (8 * j)) & 0xFFu;
-                    out_k[out_base + 2 * j]     = static_cast<T_OUT>(float(bk & 0xFu) * sk + zk);
-                    out_k[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bk >> 4) * sk + zk);
-                    out_v[out_base + 2 * j]     = static_cast<T_OUT>(float(bv & 0xFu) * sv + zv);
-                    out_v[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bv >> 4) * sv + zv);
+                    uint k_lo = uint(as_type<ushort>(static_cast<T_OUT>(float(bk & 0xFu) * sk + zk)));
+                    uint k_hi = uint(as_type<ushort>(static_cast<T_OUT>(float(bk >> 4) * sk + zk)));
+                    vk[j] = k_lo | (k_hi << 16);
+                    uint v_lo = uint(as_type<ushort>(static_cast<T_OUT>(float(bv & 0xFu) * sv + zv)));
+                    uint v_hi = uint(as_type<ushort>(static_cast<T_OUT>(float(bv >> 4) * sv + zv)));
+                    vv[j] = v_lo | (v_hi << 16);
                 }
+                ok4[o4] = vk;
+                ov4[o4] = vv;
             }
         } else if (qb >= n_ssd_qsa && qb < n_comp_qsa) {
             uint t_tok = uint(qb - n_ssd_qsa) * 4 + tok;
             const device uint4* tk4 = (const device uint4*)tail_k_pad;
             const device uint4* tv4 = (const device uint4*)tail_v_pad;
-            device uint4* ok4 = (device uint4*)out_k;
-            device uint4* ov4 = (device uint4*)out_v;
-            uint toff = (h * 32 + t_tok) * VEC_D8 + vec_d;
-            uint o4   = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+            uint toff = (h * tail_len + t_tok) * VEC_D8 + vec_d;
             ok4[o4] = tk4[toff];
             ov4[o4] = tv4[toff];
         } else {
-            device uint4* ok4 = (device uint4*)out_k;
-            device uint4* ov4 = (device uint4*)out_v;
-            uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
             ok4[o4] = uint4(0);
             ov4[o4] = uint4(0);
         }
@@ -1226,7 +1304,9 @@ class MFlashSsdQsaCache(_BaseCache):
         self.sparse_prefill = sparse_prefill
         self.async_prefetch = async_prefetch
         self._next_qsa_cache: Optional["MFlashSsdQsaCache"] = None
+        self._last_decode_raw: Optional[np.ndarray] = None
         self._last_decode_gids: Optional[np.ndarray] = None
+        self._zero_tail = mx.zeros((1, num_kv_heads, 1, head_dim), dtype=mx.bfloat16)
 
         self.qsa_per_page = {16: 2, 8: 4, 4: 8}[quant_bits]
         self.qsa_shift = {16: 1, 8: 2, 4: 3}[quant_bits]
@@ -1409,10 +1489,11 @@ class MFlashSsdQsaCache(_BaseCache):
             freed = self.ssd_pages[keep_pages:]
             self.engine.free_blocks(freed)
             self._sync_pages_buf_truncate(keep_pages)
+            self._last_decode_raw = None
             self._last_decode_gids = None
         elif self.tail_k is not None:
-            self.tail_k = self.tail_k[..., :rem, :] if rem > 0 else None
-            self.tail_v = self.tail_v[..., :rem, :] if rem > 0 else None
+            self.tail_k = mx.contiguous(self.tail_k[..., :rem, :]) if rem > 0 else None
+            self.tail_v = mx.contiguous(self.tail_v[..., :rem, :]) if rem > 0 else None
         self.offset = new_offset
         if self.index_keys is not None:
             self.index_keys = self.index_keys[:, : self.offset]
@@ -1596,8 +1677,8 @@ class MFlashSsdQsaCache(_BaseCache):
             self._sync_pages_buf_append(new_blk_ids)
 
             if rem > 0:
-                self.tail_k = cur_k[:, :, flush_tokens:, :]
-                self.tail_v = cur_v[:, :, flush_tokens:, :]
+                self.tail_k = mx.contiguous(cur_k[:, :, flush_tokens:, :])
+                self.tail_v = mx.contiguous(cur_v[:, :, flush_tokens:, :])
             else:
                 self.tail_k = None
                 self.tail_v = None
@@ -2017,7 +2098,14 @@ class MFlashSsdQsaCache(_BaseCache):
             return
         if self.engine.eviction_count() == 0:
             return
-        nxt_gids = self._next_qsa_cache._last_decode_gids
+        nxt = self._next_qsa_cache
+        nxt_raw = nxt._last_decode_raw
+        if nxt_raw is not None and nxt_raw.size > 0 and nxt._ssd_page_count > 0:
+            self.engine.prefetch_qsa_raw(
+                nxt_raw, nxt._ssd_pages_buf, nxt._ssd_page_count, nxt.qsa_per_page
+            )
+            return
+        nxt_gids = nxt._last_decode_gids
         if nxt_gids is not None and nxt_gids.size > 0:
             self.engine.prefetch_blocks(nxt_gids)
 
@@ -2039,15 +2127,14 @@ class MFlashSsdQsaCache(_BaseCache):
         n_ssd_qsa = self._ssd_page_count * self.qsa_per_page
         n_comp_qsa = self.offset // QSA_BLOCK_TOKENS
         if self.tail_k is not None:
-            t_pad = self.tokens_per_page - int(self.tail_k.shape[2])
-            tk_pad = mx.pad(self.tail_k, [(0, 0), (0, 0), (0, t_pad), (0, 0)])
-            tv_pad = mx.pad(self.tail_v, [(0, 0), (0, 0), (0, t_pad), (0, 0)])
+            tail_len = int(self.tail_k.shape[2])
+            tk_pad = mx.contiguous(self.tail_k)
+            tv_pad = mx.contiguous(self.tail_v)
         else:
-            tk_pad = mx.zeros(
-                (1, self.num_kv_heads, self.tokens_per_page, self.head_dim), dtype=mx.bfloat16
-            )
-            tv_pad = tk_pad
-        limits = mx.array([n_ssd_qsa, n_comp_qsa], dtype=mx.int32)
+            tail_len = 0
+            tk_pad = self._zero_tail
+            tv_pad = self._zero_tail
+        limits = mx.array([n_ssd_qsa, n_comp_qsa, tail_len], dtype=mx.int32)
         vec_d = self.head_dim // 8
         out_shapes = [
             (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
@@ -2089,7 +2176,8 @@ class MFlashSsdQsaCache(_BaseCache):
         self.gpu_direct_decode_calls += 1
         pool = self._pool_bf16_or_i8()
         assert pool is not None and self._page_to_slot_mx is not None
-        sb = mx.contiguous(selected_qsa_blocks[0, 0].astype(mx.int32))
+        sb_0 = selected_qsa_blocks[0, 0]
+        sb = mx.contiguous(sb_0 if sb_0.dtype == mx.int32 else sb_0.astype(mx.int32))
         ok, ov = self._dispatch_direct_gpu_gather(pool, sb, int(sb.shape[0]))
         self.engine._pending_gpu_gather = (ok, ov)
 
@@ -2124,22 +2212,22 @@ class MFlashSsdQsaCache(_BaseCache):
         b2s_len = int(self.engine._b2s_len)
         assert pool is not None and self._ssd_pages_mx is not None and b2s is not None
 
-        sb = mx.contiguous(selected_qsa_blocks[0, 0].astype(mx.int32))
+        sb_0 = selected_qsa_blocks[0, 0]
+        sb = mx.contiguous(sb_0 if sb_0.dtype == mx.int32 else sb_0.astype(mx.int32))
         topk = int(sb.shape[0])
         n_ssd_qsa = self._ssd_page_count * self.qsa_per_page
         n_comp_qsa = self.offset // QSA_BLOCK_TOKENS
 
         if self.tail_k is not None:
-            t_pad = self.tokens_per_page - int(self.tail_k.shape[2])
-            tk_pad = mx.pad(self.tail_k, [(0, 0), (0, 0), (0, t_pad), (0, 0)])
-            tv_pad = mx.pad(self.tail_v, [(0, 0), (0, 0), (0, t_pad), (0, 0)])
+            tail_len = int(self.tail_k.shape[2])
+            tk_pad = mx.contiguous(self.tail_k)
+            tv_pad = mx.contiguous(self.tail_v)
         else:
-            tk_pad = mx.zeros(
-                (1, self.num_kv_heads, self.tokens_per_page, self.head_dim), dtype=mx.bfloat16
-            )
-            tv_pad = tk_pad
+            tail_len = 0
+            tk_pad = self._zero_tail
+            tv_pad = self._zero_tail
 
-        limits = mx.array([n_ssd_qsa, n_comp_qsa, b2s_len], dtype=mx.int32)
+        limits = mx.array([n_ssd_qsa, n_comp_qsa, b2s_len, tail_len], dtype=mx.int32)
         vec_d = self.head_dim // 8
         if self.quant_bits == 16:
             ok, ov, miss_mask = _qsa_pool_gather_dynamic_gpu_bf16_kernel()(
@@ -2220,9 +2308,9 @@ class MFlashSsdQsaCache(_BaseCache):
             self.engine._optimistic_miss_flags.append(mx.any(miss_mask))
             return ok, ov
 
-        mx.eval(selected_qsa_blocks)
         if overlap_arrays:
             mx.async_eval(*overlap_arrays)
+        mx.eval(selected_qsa_blocks)
         raw_arr = np.ascontiguousarray(selected_qsa_blocks[0, 0], dtype=np.int32)
         n_ssd_qsa_blocks = self._ssd_page_count * self.qsa_per_page
         pool = self._pool_bf16_or_i8()
@@ -2248,12 +2336,8 @@ class MFlashSsdQsaCache(_BaseCache):
             )
             self.dynamic_gpu_gather_calls += 1
             if self.async_prefetch:
-                uniq_pg = np.unique(raw_arr[raw_arr < n_ssd_qsa_blocks] >> self.qsa_shift)
-                if uniq_pg.size > 0:
-                    self._last_decode_gids = np.ascontiguousarray(
-                        self._ssd_pages_buf[uniq_pg], dtype=np.uint64
-                    )
-                    self._trigger_next_layer_prefetch()
+                self._last_decode_raw = raw_arr
+                self._trigger_next_layer_prefetch()
             return ok, ov
 
         sel_k: Optional[mx.array] = None
@@ -2275,19 +2359,14 @@ class MFlashSsdQsaCache(_BaseCache):
             if valid_cnt > 0:
                 sel_k, sel_v = self._gather_qsa_from_raw_slots(pool, slots_u32, sub_u32, pidx_u32)
                 if self.async_prefetch:
-                    self._last_decode_gids = np.ascontiguousarray(
-                        self._ssd_pages_buf[np.unique(pidx_u32)], dtype=np.uint64
-                    )
+                    self._last_decode_raw = raw_arr
                     self._trigger_next_layer_prefetch()
         else:
             valid_arr = np.unique(raw_arr[(raw_arr >= 0) & (raw_arr < n_ssd_qsa_blocks)])
             sel_k, sel_v = self._fetch_qsa_block_ids_ssd(valid_arr)
             self.engine._step_ssd_misses = getattr(self.engine, "_step_ssd_misses", 0) + 1
             if self.async_prefetch and valid_arr.size > 0:
-                uniq_pg = np.unique(valid_arr >> self.qsa_shift)
-                self._last_decode_gids = np.ascontiguousarray(
-                    self._ssd_pages_buf[uniq_pg], dtype=np.uint64
-                )
+                self._last_decode_raw = raw_arr
                 self._trigger_next_layer_prefetch()
 
         tk, tv = self._extract_tail_for_sparse(raw_arr, n_ssd_qsa_blocks)
@@ -2396,9 +2475,7 @@ class MFlashSsdQsaCache(_BaseCache):
                     all_pidx = np.ascontiguousarray(np.concatenate(all_pidx_l), dtype=np.uint32)
                     ok, ov = self._gather_qsa_from_raw_slots(pool, all_slots, all_sub, all_pidx)
                     if self.async_prefetch:
-                        self._last_decode_gids = np.ascontiguousarray(
-                            self._ssd_pages_buf[np.unique(u_pidx_v)], dtype=np.uint64
-                        )
+                        self._last_decode_raw = raw_flat
                         self._trigger_next_layer_prefetch()
                     pos_tok = 0
                     for t, cnt in enumerate(tok_counts):
@@ -2413,13 +2490,8 @@ class MFlashSsdQsaCache(_BaseCache):
                 valid_t = np.unique(r_t[(r_t >= 0) & (r_t < n_ssd_qsa)])
                 per_tok_ssd_k[t], per_tok_ssd_v[t] = self._fetch_qsa_block_ids_ssd(valid_t)
             if self.async_prefetch:
-                valid_all = np.unique(raw_flat[(raw_flat >= 0) & (raw_flat < n_ssd_qsa)])
-                if valid_all.size > 0:
-                    uniq_pg = np.unique(valid_all >> self.qsa_shift)
-                    self._last_decode_gids = np.ascontiguousarray(
-                        self._ssd_pages_buf[uniq_pg], dtype=np.uint64
-                    )
-                    self._trigger_next_layer_prefetch()
+                self._last_decode_raw = raw_flat
+                self._trigger_next_layer_prefetch()
 
         outs = []
         for t in range(L):
@@ -2550,6 +2622,8 @@ class MFlashSsdQsaCache(_BaseCache):
                 )
         self.offset = int(meta["offset"])
         self._sync_pages_buf_set(meta["ssd_pages"])
+        self._last_decode_raw = None
+        self._last_decode_gids = None
         self.tail_k = None if meta["tail_k"] is None else mx.array(meta["tail_k"]).view(mx.bfloat16)
         self.tail_v = None if meta["tail_v"] is None else mx.array(meta["tail_v"]).view(mx.bfloat16)
         sc = meta.get("scales")

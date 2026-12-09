@@ -182,6 +182,17 @@ def _bind_lib(lib: ctypes.CDLL) -> None:
     ]
     lib.mfk_engine_prefetch_blocks.restype = ctypes.c_int32
 
+    lib.mfk_engine_prefetch_qsa_raw.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.mfk_engine_prefetch_qsa_raw.restype = ctypes.c_int32
+
     lib.mfk_engine_attach_block_to_slot.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -574,6 +585,32 @@ class MFlashKvEngine:
         )
         if rc != 0:
             raise RuntimeError(f"prefetch_blocks failed with code {rc}")
+        return int(submitted.value)
+
+    def prefetch_qsa_raw(
+        self,
+        raw_qsa_i32,
+        ssd_pages_u64,
+        ssd_page_count: int,
+        qsa_per_page: int,
+    ) -> int:
+        """Zero-NumPy asynchronous NVMe prefetch directly from raw QSA block IDs."""
+        self._require_open()
+        raw_count = int(raw_qsa_i32.size)
+        if raw_count == 0 or ssd_page_count == 0:
+            return 0
+        submitted = ctypes.c_uint32(0)
+        rc = self._lib.mfk_engine_prefetch_qsa_raw(
+            self._handle,
+            ctypes.c_void_p(int(raw_qsa_i32.ctypes.data)),
+            ctypes.c_uint32(raw_count),
+            ctypes.c_void_p(int(ssd_pages_u64.ctypes.data)),
+            ctypes.c_uint32(int(ssd_page_count)),
+            ctypes.c_uint32(int(qsa_per_page)),
+            ctypes.byref(submitted),
+        )
+        if rc != 0:
+            raise RuntimeError(f"prefetch_qsa_raw failed with code {rc}")
         return int(submitted.value)
 
     def attach_block_to_slot(self, b2s_ptr: int, b2s_len: int) -> None:

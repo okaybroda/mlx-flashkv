@@ -473,6 +473,9 @@ impl MacKvEngine {
         if self.pending_token.is_some() {
             let _ = self.finish_reads();
         }
+        if self.pending_write_token.is_some() {
+            let _ = self.finish_writes();
+        }
         self.planner.invalidate_blocks(block_ids);
         self.store.free_blocks(block_ids);
     }
@@ -502,10 +505,18 @@ impl MacKvEngine {
             self.finish_reads()
                 .map_err(|e| format!("draining previous read batch failed with errno {e}"))?;
         }
-        let plan = self
-            .planner
-            .plan_layer(selected_blocks)
-            .map_err(|e| e.to_string())?;
+        if self.pending_write_token.is_some() && self.is_write_done() {
+            let _ = self.finish_writes();
+        }
+        let plan = match self.planner.plan_layer(selected_blocks) {
+            Ok(p) => p,
+            Err(e) if self.pending_write_token.is_some() => {
+                self.finish_writes()
+                    .map_err(|we| format!("draining writeback before read failed with errno {we}"))?;
+                self.planner.plan_layer(selected_blocks).map_err(|_| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let mut slots = Vec::with_capacity(plan.ops.len());
         for op in &plan.ops {
             match *op {
@@ -643,7 +654,42 @@ impl MacKvEngine {
             self.finish_reads()
                 .map_err(|e| format!("finish_reads before write_blocks_warm failed: errno {e}"))?;
         }
+        if self.pending_write_token.is_some() {
+            self.finish_writes()
+                .map_err(|e| format!("finish_writes before write_blocks_warm failed: errno {e}"))?;
+        }
         let chunk_cap = self.single_wave_cap();
+        if block_ids.len() <= chunk_cap {
+            let plan = self.planner.plan_layer(block_ids).map_err(|e| e.to_string())?;
+            let mut entries: Vec<(u64, u32)> = Vec::with_capacity(block_ids.len());
+            self.pending_writes.clear();
+            self.pending_write_slots.clear();
+            for (j, op) in plan.ops.iter().enumerate() {
+                let slot = match *op {
+                    CacheOp::Hit { slot } | CacheOp::Fetch { slot, .. } => slot,
+                };
+                let dst = self.slot_ptr(slot);
+                let src = unsafe { src_ptr.add(j * self.block_bytes) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src, dst, self.block_bytes);
+                }
+                out_slots[j] = slot;
+                entries.push((block_ids[j], slot));
+                self.planner.begin_writeback(slot);
+                self.pending_write_slots.push(slot);
+                self.pending_writes.push(WriteReq {
+                    block_id: block_ids[j],
+                    src_ptr: dst as *const u8,
+                });
+            }
+            self.planner.publish_b2s_entries(&entries);
+            if !self.pending_writes.is_empty() {
+                let tok = self.writer.submit_async(&self.pending_writes, self.block_bytes);
+                self.pending_write_token = Some(tok);
+                self.total_writes += self.pending_writes.len() as u64;
+            }
+            return Ok(());
+        }
         let mut pos = 0usize;
         let mut wave_entries: Vec<(u64, u32)> = Vec::with_capacity(chunk_cap);
         while pos < block_ids.len() {
@@ -1063,6 +1109,9 @@ impl MacKvEngine {
             self.finish_reads()
                 .map_err(|e| format!("draining previous read before prefetch failed: errno {e}"))?;
         }
+        if self.pending_write_token.is_some() && self.is_write_done() {
+            let _ = self.finish_writes();
+        }
         let cap_blocks = self.store.capacity_blocks();
         let mut valid: Vec<u64> = Vec::with_capacity(global_ids.len());
         for &gid in global_ids {
@@ -1074,6 +1123,51 @@ impl MacKvEngine {
             return Ok(0);
         }
         let misses = self.planner.plan_prefetch(&valid);
+        if misses.is_empty() {
+            return Ok(0);
+        }
+        self.pending_reqs.clear();
+        self.pending_b2s_publish.clear();
+        for &(block_id, slot) in &misses {
+            self.pending_reqs.push(ReadReq {
+                block_id,
+                dst_ptr: self.slot_ptr(slot),
+                dst_offset: self.slot_offset(slot),
+            });
+            self.pending_b2s_publish.push((block_id, slot));
+        }
+        let tok = self.reader.submit_async(&self.pending_reqs, self.block_bytes);
+        self.pending_token = Some(tok);
+        Ok(misses.len())
+    }
+
+    /// Zero-NumPy asynchronous NVMe prefetch directly from raw QSA block IDs.
+    pub fn prefetch_qsa_raw(
+        &mut self,
+        raw_qsa_ids: &[i32],
+        layer_ssd_pages: &[u64],
+        qsa_per_page: usize,
+    ) -> Result<usize, String> {
+        if qsa_per_page == 0 {
+            return Err("qsa_per_page must be > 0".to_string());
+        }
+        if raw_qsa_ids.is_empty() || layer_ssd_pages.is_empty() {
+            return Ok(0);
+        }
+        if self.pending_token.is_some() {
+            self.finish_reads()
+                .map_err(|e| format!("draining previous read before prefetch_qsa_raw failed: errno {e}"))?;
+        }
+        if self.pending_write_token.is_some() && self.is_write_done() {
+            let _ = self.finish_writes();
+        }
+        let cap_blocks = self.store.capacity_blocks();
+        let misses = self.planner.plan_prefetch_raw_qsa(
+            raw_qsa_ids,
+            layer_ssd_pages,
+            qsa_per_page,
+            cap_blocks,
+        );
         if misses.is_empty() {
             return Ok(0);
         }
@@ -1104,11 +1198,26 @@ impl MacKvEngine {
             self.finish_reads()
                 .map_err(|e| format!("draining previous read before ensure_qsa_resident failed: errno {e}"))?;
         }
+        if self.pending_write_token.is_some() && self.is_write_done() {
+            let _ = self.finish_writes();
+        }
         let wave_cap = self.single_wave_cap();
-        let (misses, hits) = self
-            .planner
-            .plan_ensure_raw_qsa(raw_qsa_ids, layer_ssd_pages, qsa_per_page, wave_cap)
-            .map_err(|e| e.to_string())?;
+        let (misses, hits) = match self.planner.plan_ensure_raw_qsa(
+            raw_qsa_ids,
+            layer_ssd_pages,
+            qsa_per_page,
+            wave_cap,
+        ) {
+            Ok(v) => v,
+            Err(e) if self.pending_write_token.is_some() => {
+                self.finish_writes()
+                    .map_err(|we| format!("draining writeback before ensure_qsa_resident failed: errno {we}"))?;
+                self.planner
+                    .plan_ensure_raw_qsa(raw_qsa_ids, layer_ssd_pages, qsa_per_page, wave_cap)
+                    .map_err(|_| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         self.total_hits += hits as u64;
         self.total_misses += misses.len() as u64;
         let miss_count = misses.len();
@@ -1883,7 +1992,12 @@ mod tests {
         assert!(eng_b2s.eviction_count() >= 2);
         let resident_cnt = b_ids.iter().filter(|&&id| b2s_lut[id as usize] != u32::MAX).count();
         assert_eq!(resident_cnt, 10, "expected exact 10 resident entries, got {resident_cnt}");
-        // Freeing blocks invalidates their b2s slots
+        // Test prefetch_qsa_raw + async write_blocks_warm + free_blocks pin drain
+        let raw_pf = eng_b2s.prefetch_qsa_raw(&[24i32, 28, -1, 999], &b_ids, 4).unwrap();
+        assert!(raw_pf <= 2);
+        eng_b2s.finish_reads().unwrap();
+
+        // Freeing blocks invalidates their b2s slots and safely drains any pending writes
         eng_b2s.free_blocks(&b_ids[10..12]);
         assert_eq!(b2s_lut[b_ids[10] as usize], u32::MAX);
         assert_eq!(b2s_lut[b_ids[11] as usize], u32::MAX);
@@ -1892,5 +2006,29 @@ mod tests {
         drop(eng_pf);
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_frequency_aware_eviction_protects_hot_blocks() {
+        let mut planner = LruCachePlanner::new(8);
+        // Warm 3 hot blocks (10, 20, 30) with multiple hits -> freq >= 2 (epochs 2..4)
+        planner.plan_layer(&[10, 20, 30]).unwrap();
+        planner.plan_layer(&[10, 20, 30]).unwrap();
+        planner.plan_layer(&[10, 20, 30]).unwrap();
+        // Fill remaining 5 slots across separate epochs (epochs 5..7) so [10,20,30] sit at LRU tail
+        planner.plan_layer(&[100, 101]).unwrap();
+        planner.plan_layer(&[102, 103]).unwrap();
+        planner.plan_layer(&[104]).unwrap();
+        assert_eq!(planner.live_entries(), 8);
+
+        // Stream 7 brand-new probationary one-hit blocks across epochs:
+        // pure LRU would evict [10, 20, 30] first, whereas frequency aging gives them
+        // a second chance and evicts the one-hit cold blocks [100..104, 200..201] instead.
+        for chunk in [[200u64, 201].as_slice(), &[202, 203], &[204], &[205, 206]] {
+            planner.plan_layer(chunk).unwrap();
+        }
+        let check = planner.plan_layer(&[10, 20, 30]).unwrap();
+        assert_eq!(check.hits, 3, "hot blocks must be protected by frequency aging, got {} hits", check.hits);
+        assert_eq!(check.misses.len(), 0);
     }
 }

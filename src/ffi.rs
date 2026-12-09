@@ -669,6 +669,48 @@ pub extern "C" fn mfk_engine_prefetch_blocks(
 }
 
 #[no_mangle]
+pub extern "C" fn mfk_engine_prefetch_qsa_raw(
+    raw: *mut c_void,
+    raw_qsa_ids: *const i32,
+    raw_count: u32,
+    layer_ssd_pages: *const u64,
+    ssd_page_count: u32,
+    qsa_per_page: u32,
+    out_submitted: *mut u32,
+) -> i32 {
+    if raw.is_null() || qsa_per_page == 0 {
+        return -22;
+    }
+    if (raw_count > 0 && raw_qsa_ids.is_null()) || (ssd_page_count > 0 && layer_ssd_pages.is_null())
+    {
+        return -22;
+    }
+    let eng = unsafe { &mut *(raw as *mut MacKvEngine) };
+    let raw_slice = if raw_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(raw_qsa_ids, raw_count as usize) }
+    };
+    let pages_slice = if ssd_page_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(layer_ssd_pages, ssd_page_count as usize) }
+    };
+    match eng.prefetch_qsa_raw(raw_slice, pages_slice, qsa_per_page as usize) {
+        Ok(submitted) => {
+            if !out_submitted.is_null() {
+                unsafe { *out_submitted = submitted as u32 };
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("mfk_engine_prefetch_qsa_raw failed: {e}");
+            -5
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn mfk_engine_attach_block_to_slot(
     raw: *mut c_void,
     b2s_ptr: *mut u32,
