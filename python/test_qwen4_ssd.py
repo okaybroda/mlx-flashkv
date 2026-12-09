@@ -1445,6 +1445,179 @@ def test_int4_ssd_quantization() -> None:
     print("[PASS] test_int4_ssd_quantization (all 32 residues, kv_group_size 32/64/128, dynamic b2s, L=4 verify, trim+persist)")
 
 
+def test_compact_and_quantized_indexer() -> None:
+    from types import SimpleNamespace
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpQSAIndexer
+    from mlx_qwen4_ssd import install_qwen4_ssd_hook
+
+    install_qwen4_ssd_hook()
+
+    # Validate index_quant_bits config validation
+    bad_failed = False
+    try:
+        MFlashSsdConfig(STORE_PATH, index_quant_bits=4)
+    except ValueError:
+        bad_failed = True
+    assert bad_failed, "expected ValueError for invalid index_quant_bits=4"
+
+    class _SimpleRotary:
+        def __init__(self, dim: int):
+            self.dim = dim
+            half = dim // 2
+            inv_freq = 1.0 / (10000.0 ** (mx.arange(0, half, dtype=mx.float32) / half))
+            self.inv_freq = inv_freq
+
+        def apply_rotary(self, q: mx.array, k: mx.array, pos: mx.array, unsqueeze_dim: int = 1):
+            # Per-position rotary identical in shift-invariance to Qwen4 MRoPE
+            p = pos.astype(mx.float32)
+            angles = p[..., None] * self.inv_freq[None, None, :]  # (B, L, half)
+            cos = mx.cos(angles)[:, None, :, :]
+            sin = mx.sin(angles)[:, None, :, :]
+            half = self.dim // 2
+
+            def _rot(x: mx.array) -> mx.array:
+                x_f = x.astype(mx.float32)
+                x1, x2 = x_f[..., :half], x_f[..., half:]
+                return mx.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1).astype(x.dtype)
+
+            return _rot(q), _rot(k)
+
+    cfg_idx = SimpleNamespace(
+        hidden_size=256,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=512,
+        indexer_compress_ratio=4,
+        rms_norm_eps=1e-6,
+    )
+    rotary = _SimpleRotary(128)
+    indexer = Qwen4ExpQSAIndexer(cfg_idx, rotary)
+    mx.eval(indexer.parameters())
+
+    rng = np.random.default_rng(777)
+    if os.path.exists(STORE_PATH):
+        os.remove(STORE_PATH)
+
+    engine = open_mlx_zero_copy_engine(
+        STORE_PATH, block_bytes=BLOCK_BYTES, cache_slots=256, max_disk_bytes=128 * 1024 * 1024, quant_bits=4
+    )
+    try:
+        ref = QSAKVCache()
+        c16 = MFlashSsdQsaCache(
+            engine=engine,
+            layer_idx=0,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=4,
+            compact_indexer=True,
+            index_quant_bits=16,
+        )
+        c8 = MFlashSsdQsaCache(
+            engine=engine,
+            layer_idx=1,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=4,
+            compact_indexer=True,
+            index_quant_bits=8,
+        )
+        c_full = MFlashSsdQsaCache(
+            engine=engine,
+            layer_idx=2,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=4,
+            compact_indexer=False,
+        )
+
+        # Prefill 2,048 tokens across 4 chunks of 512 (triggers 256-block flush at 1,024 & 2,048 tokens)
+        for ch in range(4):
+            h = mx.array(rng.normal(0.0, 1.0, size=(1, 512, 256)).astype(np.float32)).astype(mx.bfloat16)
+            dummy_kv = mx.zeros((1, NUM_KV_HEADS, 512, HEAD_DIM), dtype=mx.bfloat16)
+            s_ref = indexer.select(h, ref, None)
+            ref.update_and_fetch(dummy_kv, dummy_kv)
+            s_16 = indexer.select(h, c16, None)
+            c16.offset += 512
+            s_8 = indexer.select(h, c8, None)
+            c8.offset += 512
+            indexer.select(h, c_full, None)
+            c_full.offset += 512
+
+        # Note: indexer-only RAM (offset updated without KV tail) shows > 5x reduction for compact 8-bit
+        assert c8.nbytes * 5 < c_full.nbytes, (
+            f"expected >=5x indexer RAM savings, got compact8={c8.nbytes} vs full={c_full.nbytes}"
+        )
+        assert c16._index_raw_tail is not None and int(c16._index_raw_tail.shape[1]) <= 64
+        assert c8._idx_comm_count == 512 and c8._idx_blk_stage is None
+
+        # Decode 12 steps and assert bit-exact parity for index_quant_bits=16 and >98% recall overlap for 8-bit
+        overlap_sum = 0.0
+        for _ in range(12):
+            hd = mx.array(rng.normal(0.0, 1.0, size=(1, 1, 256)).astype(np.float32)).astype(mx.bfloat16)
+            dk = mx.zeros((1, NUM_KV_HEADS, 1, HEAD_DIM), dtype=mx.bfloat16)
+            s_ref = indexer.select(hd, ref, None)
+            ref.update_and_fetch(dk, dk)
+            s_16 = indexer.select(hd, c16, None)
+            c16.offset += 1
+            s_8 = indexer.select(hd, c8, None)
+            c8.offset += 1
+            mx.eval(s_ref.selected_blocks, s_16.selected_blocks, s_8.selected_blocks)
+            a_ref = set(np.asarray(s_ref.selected_blocks[0, 0]).tolist())
+            a_16 = set(np.asarray(s_16.selected_blocks[0, 0]).tolist())
+            a_8 = set(np.asarray(s_8.selected_blocks[0, 0]).tolist())
+            assert np.array_equal(
+                np.sort(np.asarray(s_ref.selected_blocks[0, 0])),
+                np.sort(np.asarray(s_16.selected_blocks[0, 0])),
+            ), "compact index_quant_bits=16 must match QSAKVCache selected_blocks bit-for-bit"
+            overlap_sum += len(a_ref & a_8) / float(len(a_ref))
+        mean_overlap = overlap_sum / 12.0
+        assert mean_overlap >= 0.98, f"expected >=98% top-k overlap for index_quant_bits=8, got {mean_overlap:.3f}"
+
+        # Rollback trim(7) + continue decode -> still bit-exact for c16 and valid for c8
+        ref.trim(7)
+        c16.trim(7)
+        c8.trim(7)
+        for _ in range(5):
+            hd = mx.array(rng.normal(0.0, 1.0, size=(1, 1, 256)).astype(np.float32)).astype(mx.bfloat16)
+            dk = mx.zeros((1, NUM_KV_HEADS, 1, HEAD_DIM), dtype=mx.bfloat16)
+            s_ref = indexer.select(hd, ref, None)
+            ref.update_and_fetch(dk, dk)
+            s_16 = indexer.select(hd, c16, None)
+            c16.offset += 1
+            s_8 = indexer.select(hd, c8, None)
+            c8.offset += 1
+            mx.eval(s_ref.selected_blocks, s_16.selected_blocks, s_8.selected_blocks)
+            assert np.array_equal(
+                np.sort(np.asarray(s_ref.selected_blocks[0, 0])),
+                np.sort(np.asarray(s_16.selected_blocks[0, 0])),
+            ), "post-trim compact index_quant_bits=16 drifted from QSAKVCache"
+
+        # Persistence roundtrip for compact 8-bit indexer
+        meta8 = c8.export_metadata()
+        c8_restored = MFlashSsdQsaCache(
+            engine=engine,
+            layer_idx=1,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=4,
+            compact_indexer=True,
+            index_quant_bits=8,
+        )
+        c8_restored.restore_metadata(meta8)
+        hd_fin = mx.array(rng.normal(0.0, 1.0, size=(1, 1, 256)).astype(np.float32)).astype(mx.bfloat16)
+        s_orig = indexer.select(hd_fin, c8, None)
+        s_rest = indexer.select(hd_fin, c8_restored, None)
+        mx.eval(s_orig.selected_blocks, s_rest.selected_blocks)
+        assert np.array_equal(
+            np.asarray(s_orig.selected_blocks),
+            np.asarray(s_rest.selected_blocks),
+        ), "compact 8-bit indexer metadata roundtrip mismatch"
+    finally:
+        engine.close()
+    print(f"[PASS] test_compact_and_quantized_indexer (bf16 bit-exact, 8-bit overlap={mean_overlap:.3f}, trim+persist)")
+
+
 if __name__ == "__main__":
     try:
         for zc in [False, True]:
@@ -1463,6 +1636,7 @@ if __name__ == "__main__":
         test_batched_sparse_verify_parity()
         test_dynamic_gpu_direct_and_b2s_eviction()
         test_int4_ssd_quantization()
+        test_compact_and_quantized_indexer()
         print("ALL QWEN4 SSD UNIT TESTS PASSED")
     finally:
         if os.path.exists(STORE_PATH):

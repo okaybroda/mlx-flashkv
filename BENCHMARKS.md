@@ -428,4 +428,23 @@ Measured on intact `Qwen4-35B-A3B-oQ2.5e-mtp` (`13.519 GiB` active, `ple_cache_r
   2. **`128 MiB` `int4_turbo` SSD spill:** Frequency-aware S3-FIFO eviction slashed misses **`2.89×`** on prose (`117,464 → 40,699`, boosting hit rate `75.2% → 91.4%`, prefill `498.7 → 515.7 tok/s`, steady decode `30.78 → 31.73 tok/s`) and **`2.24×`** on 32K needle (`120,890 → 53,982`, tail-32 `24.90 → 27.33 tok/s`, **+9.8%**), preserving exact recall (`"amber-lynx-731"`, `"418 Hz"`).
   3. **`128 MiB` `int8_fast` heavy spill:** Cut misses by `65,515` (`544,995 → 479,480`, **`+23.2%`** cache hits vs Round 10's pure LRU).
 
+---
+
+## Round 13 — Compact & 8-Bit Quantized QSA Indexer + 100K Zero-Eviction `int4_turbo` (Intact VLM, `oQ2.5e-mtp`)
+
+Implemented incremental raw indexer compaction (`compact_indexer=True`) and 2-tier 8-bit quantized block summary scoring (`index_quant_bits=8`) inside `MFlashSsdQsaCache` (`python/mlx_qwen4_ssd.py`):
+- **Incremental Raw Index Eviction (`compact_indexer=True`):** Drops already-summarized raw `index_keys` and `index_position_ids` immediately after folding 4-token blocks, retaining only a `<= 64`-token tail for rollback `trim()` and speculative decode parity (`index_quant_bits=16` is 100% bit-exact vs `QSAKVCache`).
+- **2-Tier 8-Bit Block Summary Scoring (`index_quant_bits=8`, default for `MFlashSsdConfig.int4_turbo`):** Buffers up to `256` recent blocks in `bfloat16` staging before batch-quantizing (`group_size=64, bits=8`) into committed `uint32` arrays scored via `mx.quantized_matmul`, achieving `99.3%` top-k block selection overlap vs `bf16` while slashing QSA RAM nearly `4×` at 32K (`122.07 → 31.45 MiB`) and **`24.0×` vs native full-RAM QSA at 100K** (`2,263.52 → 94.45 MiB`).
+
+Measured on intact `Qwen4-35B-A3B-oQ2.5e-mtp` (`13.519 GiB` active, `quant_bits=4, kv_group_size=64, compact_indexer=True, index_quant_bits=8`, `ple_cache_rows=65536`, `async_prefetch=True`, `mx.set_wired_limit=16.50 GiB`, `max_new_tokens=64`, 50 ms `ioreg` GPU sampling):
+
+| Scenario (`pool`) | Context | Prefill Speed (Total) | Decode Overall / Steady / Tail-32 | GPU Util (Mean / P95 / Max) | QSA RAM vs Full-RAM | SSD / Peak MLX | Hits / Misses / Evict | Recall |
+|---|---:|---:|---:|---:|---|---:|---:|---|
+| **32K `int4` + `idx8` (`256 MiB`)** | `32,768` | **`519.6 tok/s`** | `33.33` / `34.48` / `38.46 tok/s` | `81.8%` / **`95.0%`** / `95%` | **`31.45 MiB`** *(down `3.88×` from `122.07M`)* | `160.16M` / **`15.280G`** | `329,899` / **`0`** / **`0`** | `—` |
+| **100K Needle `int4` + `idx8` (`512 MiB`)** | **`99,999`** | **`419.5 tok/s` (`238.37s`)** | **`32.39`** / **`32.85`** / **`32.37 tok/s`** | **`81.6%`** / **`93.0%`** / **`94%`** | **`94.45 MiB` vs `2,263.52 MiB`** (**`2.12 GiB` saved, `24.0×`**) | `488.44M` / **`16.661G`** | **`2,762,847`** / **`0`** / **`0`** | **`needle_ok=True`** (`amber-lynx-731`, `418 Hz`) |
+
+- **100K Scaling Leap (`99,999` tokens, intact VLM, Round 8 `int8` → Round 13 `int4` + `idx8`):**
+  1. **Zero SSD evictions at `100K` (`5.76M → 0` evictions):** `488.44 MiB` of 4-bit KV fits `100%` inside the `512 MiB` zero-copy pool (`2,762,847` hits / `0` misses), nearly doubling 100K steady decode (**`17.7 → 32.85 tok/s`**, **1.86× faster**) at **`93.0%` P95 GPU utilization**.
+  2. **`2.72×` faster 100K prefill (`10.82 min → 3.97 min`):** Window prefill stayed at `525.9 tok/s` (`10K`), `413.2 tok/s` (`50K`), `374.5 tok/s` (`80K`), and `339.7 tok/s` (`100K`), with **0 dense or spill stalls**.
+  3. **`24.0×` QSA RAM reduction (`2,263.52 MiB → 94.45 MiB`):** Dropping raw `index_keys` and 8-bit quantizing block summaries cut QSA RAM by **`2.12 GiB`** (`316.91 MiB → 94.45 MiB`), holding total peak memory almost flat across `90,000` tokens (`16.517 GiB` @ 10K → `16.661 GiB` @ 100K) while recalling the token-0 needle verbatim.
 

@@ -24,6 +24,7 @@ from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpAttention,
     Qwen4ExpBatchInvariantForward,
     Qwen4ExpModel,
+    Qwen4ExpQSAIndexer,
     _append_indexer_positions,
     _qsa_memory_profile,
 )
@@ -1044,6 +1045,8 @@ class MFlashSsdConfig:
     store_path: str | Path
     quant_bits: int = 16
     kv_group_size: int = 64
+    compact_indexer: bool = True
+    index_quant_bits: int = 16
     warm_writes: bool = True
     gpu_direct_hit: bool = False
     sparse_prefill: bool = True
@@ -1059,6 +1062,8 @@ class MFlashSsdConfig:
     def __post_init__(self) -> None:
         if self.quant_bits not in (4, 8, 16):
             raise ValueError(f"quant_bits must be 4, 8, or 16, got {self.quant_bits}")
+        if self.index_quant_bits not in (8, 16):
+            raise ValueError(f"index_quant_bits must be 8 or 16, got {self.index_quant_bits}")
         if self.quant_bits == 4:
             if (
                 self.kv_group_size < 8
@@ -1100,11 +1105,15 @@ class MFlashSsdConfig:
         sparse_prefill: bool = True,
         async_prefetch: bool = False,
         ple_cache_rows: int = 65536,
+        compact_indexer: bool = True,
+        index_quant_bits: int = 16,
     ) -> "MFlashSsdConfig":
         """Bit-exact bfloat16 SSD KV preset (`quant_bits=16, warm_writes=True`)."""
         return cls(
             store_path=store_path,
             quant_bits=16,
+            compact_indexer=compact_indexer,
+            index_quant_bits=index_quant_bits,
             warm_writes=True,
             gpu_direct_hit=gpu_direct_hit,
             sparse_prefill=sparse_prefill,
@@ -1125,11 +1134,15 @@ class MFlashSsdConfig:
         sparse_prefill: bool = True,
         async_prefetch: bool = False,
         ple_cache_rows: int = 65536,
+        compact_indexer: bool = True,
+        index_quant_bits: int = 16,
     ) -> "MFlashSsdConfig":
         """2x SSD/hot-pool capacity INT8 preset (`quant_bits=8, warm_writes=True, gpu_direct_hit=True`)."""
         return cls(
             store_path=store_path,
             quant_bits=8,
+            compact_indexer=compact_indexer,
+            index_quant_bits=index_quant_bits,
             warm_writes=True,
             gpu_direct_hit=gpu_direct_hit,
             sparse_prefill=sparse_prefill,
@@ -1151,12 +1164,16 @@ class MFlashSsdConfig:
         sparse_prefill: bool = True,
         async_prefetch: bool = False,
         ple_cache_rows: int = 65536,
+        compact_indexer: bool = True,
+        index_quant_bits: int = 8,
     ) -> "MFlashSsdConfig":
         """4x SSD/hot-pool capacity 4-bit preset (`quant_bits=4, warm_writes=True, gpu_direct_hit=True`)."""
         return cls(
             store_path=store_path,
             quant_bits=4,
             kv_group_size=kv_group_size,
+            compact_indexer=compact_indexer,
+            index_quant_bits=index_quant_bits,
             warm_writes=True,
             gpu_direct_hit=gpu_direct_hit,
             sparse_prefill=sparse_prefill,
@@ -1272,9 +1289,13 @@ class MFlashSsdQsaCache(_BaseCache):
         gpu_direct_hit: bool = False,
         sparse_prefill: bool = True,
         async_prefetch: bool = False,
+        compact_indexer: bool = True,
+        index_quant_bits: int = 16,
     ) -> None:
         if quant_bits not in (4, 8, 16):
             raise ValueError(f"quant_bits must be 4, 8, or 16, got {quant_bits}")
+        if index_quant_bits not in (8, 16):
+            raise ValueError(f"index_quant_bits must be 8 or 16, got {index_quant_bits}")
         if quant_bits == 4 and (
             kv_group_size < 8
             or (kv_group_size & (kv_group_size - 1)) != 0
@@ -1335,11 +1356,23 @@ class MFlashSsdQsaCache(_BaseCache):
         self._page_to_slot_list: list[int] = []
         self._page_to_slot_mx: Optional[mx.array] = None
 
-        # QSA indexer state (kept compact in RAM, identical to QSAKVCache)
+        # QSA indexer state (compact tail + optional 8-bit 2-tier block summaries)
+        self.compact_indexer: bool = bool(compact_indexer)
+        self.index_quant_bits: int = int(index_quant_bits)
         self.index_keys: Optional[mx.array] = None
         self.index_position_ids: Optional[mx.array] = None
         self.index_block_keys: Optional[mx.array] = None
         self.index_block_ratio: Optional[int] = None
+        self._index_total_len: int = 0
+        self._index_tail_start: int = 0
+        self._index_raw_tail: Optional[mx.array] = None
+        self._index_pos_tail: Optional[mx.array] = None
+        self._idx_comm_count: int = 0
+        self._idx_comm_bf16: Optional[mx.array] = None
+        self._idx_comm_q: Optional[mx.array] = None
+        self._idx_comm_scales: Optional[mx.array] = None
+        self._idx_comm_biases: Optional[mx.array] = None
+        self._idx_blk_stage: Optional[mx.array] = None
 
         # Instrumentation counters
         self.sparse_decode_calls: int = 0
@@ -1441,12 +1474,141 @@ class MFlashSsdQsaCache(_BaseCache):
                 self.index_keys,
                 self.index_position_ids,
                 self.index_block_keys,
+                self._index_raw_tail,
+                self._index_pos_tail,
+                self._idx_comm_bf16,
+                self._idx_comm_q,
+                self._idx_comm_scales,
+                self._idx_comm_biases,
+                self._idx_blk_stage,
             )
             if x is not None
         ]
 
     def _pool_bf16_or_i8(self) -> Optional[mx.array]:
         return getattr(self.engine, "mlx_pool", getattr(self.engine, "mlx_pool_bf16", None))
+
+    def _idx_total_blk_count(self) -> int:
+        st = 0 if self._idx_blk_stage is None else int(self._idx_blk_stage.shape[2])
+        return self._idx_comm_count + st
+
+    def append_compact_indexer_raw(
+        self, raw_keys: mx.array, position_ids: mx.array
+    ) -> tuple[int, int, mx.array, mx.array]:
+        if self._index_raw_tail is None:
+            self._index_raw_tail = raw_keys
+            self._index_pos_tail = position_ids
+        else:
+            self._index_raw_tail = mx.concatenate([self._index_raw_tail, raw_keys], axis=1)
+            self._index_pos_tail = _append_indexer_positions(
+                self._index_pos_tail, position_ids
+            )
+        self._index_total_len += int(raw_keys.shape[1])
+        return (
+            self._index_total_len,
+            self._index_tail_start,
+            self._index_raw_tail,
+            self._index_pos_tail,
+        )
+
+    def _flush_compact_index_stage(self) -> None:
+        st = self._idx_blk_stage
+        if st is None:
+            return
+        n_st = int(st.shape[2])
+        if n_st == 0:
+            self._idx_blk_stage = None
+            return
+        if self.index_quant_bits == 16:
+            self._idx_comm_bf16 = (
+                st
+                if self._idx_comm_bf16 is None
+                else mx.concatenate([self._idx_comm_bf16, st], axis=2)
+            )
+        else:
+            fq, fs, fb = mx.quantize(st[0, 0].astype(mx.bfloat16), group_size=64, bits=8)
+            if self._idx_comm_q is None:
+                self._idx_comm_q = fq
+                self._idx_comm_scales = fs
+                self._idx_comm_biases = fb
+            else:
+                self._idx_comm_q = mx.concatenate([self._idx_comm_q, fq], axis=0)
+                self._idx_comm_scales = mx.concatenate([self._idx_comm_scales, fs], axis=0)
+                self._idx_comm_biases = mx.concatenate([self._idx_comm_biases, fb], axis=0)
+        self._idx_blk_stage = None
+        self._idx_comm_count += n_st
+
+    def append_compact_index_blocks(
+        self, new_blocks: Optional[mx.array], ratio: int, keep_tail_tokens: int = 64
+    ) -> None:
+        if self.index_block_ratio != ratio:
+            self.clear_index_blocks()
+            self.index_block_ratio = ratio
+        if new_blocks is not None and int(new_blocks.shape[2]) > 0:
+            self._idx_blk_stage = (
+                new_blocks
+                if self._idx_blk_stage is None
+                else mx.concatenate([self._idx_blk_stage, new_blocks], axis=2)
+            )
+            if int(self._idx_blk_stage.shape[2]) >= 256:
+                self._flush_compact_index_stage()
+        total_blk = self._idx_total_blk_count()
+        folded_end = total_blk * ratio
+        target_start = min(
+            folded_end,
+            max(self._index_tail_start, self._index_total_len - keep_tail_tokens),
+        )
+        drop = target_start - self._index_tail_start
+        if drop > 0 and self._index_raw_tail is not None:
+            if drop >= int(self._index_raw_tail.shape[1]):
+                self._index_raw_tail = None
+                self._index_pos_tail = None
+            else:
+                self._index_raw_tail = mx.contiguous(self._index_raw_tail[:, drop:])
+                self._index_pos_tail = mx.contiguous(self._index_pos_tail[..., drop:])
+            self._index_tail_start += drop
+
+    def score_compact_index_blocks(self, query: mx.array, n_blocks: int) -> mx.array:
+        if n_blocks <= 0:
+            return mx.zeros((1, query.shape[1], query.shape[2], 0), dtype=mx.float32)
+        parts: list[mx.array] = []
+        q_f32: Optional[mx.array] = None
+        if self._idx_comm_count > 0:
+            if self.index_quant_bits == 16:
+                assert self._idx_comm_bf16 is not None
+                q_f32 = query if query.dtype == mx.float32 else query.astype(mx.float32)
+                parts.append(
+                    q_f32 @ self._idx_comm_bf16.astype(mx.float32).transpose(0, 1, 3, 2)
+                )
+            else:
+                assert (
+                    self._idx_comm_q is not None
+                    and self._idx_comm_scales is not None
+                    and self._idx_comm_biases is not None
+                )
+                q_bf = query if query.dtype == mx.bfloat16 else query.astype(mx.bfloat16)
+                sc = mx.quantized_matmul(
+                    q_bf,
+                    self._idx_comm_q,
+                    self._idx_comm_scales,
+                    self._idx_comm_biases,
+                    transpose=True,
+                    group_size=64,
+                    bits=8,
+                )
+                parts.append(sc.astype(mx.float32))
+        if self._idx_blk_stage is not None and int(self._idx_blk_stage.shape[2]) > 0:
+            if q_f32 is None:
+                q_f32 = query if query.dtype == mx.float32 else query.astype(mx.float32)
+            parts.append(
+                q_f32 @ self._idx_blk_stage.astype(mx.float32).transpose(0, 1, 3, 2)
+            )
+        if not parts:
+            return mx.zeros((1, query.shape[1], query.shape[2], 0), dtype=mx.float32)
+        scores = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-1)
+        if int(scores.shape[-1]) > n_blocks:
+            scores = scores[..., :n_blocks]
+        return scores
 
     def update_indexer(self, keys: mx.array, position_ids: mx.array):
         if self.index_keys is None:
@@ -1462,6 +1624,12 @@ class MFlashSsdQsaCache(_BaseCache):
     def clear_index_blocks(self):
         self.index_block_keys = None
         self.index_block_ratio = None
+        self._idx_comm_count = 0
+        self._idx_comm_bf16 = None
+        self._idx_comm_q = None
+        self._idx_comm_scales = None
+        self._idx_comm_biases = None
+        self._idx_blk_stage = None
 
     def empty(self) -> bool:
         return self.offset == 0
@@ -1495,10 +1663,63 @@ class MFlashSsdQsaCache(_BaseCache):
             self.tail_k = mx.contiguous(self.tail_k[..., :rem, :]) if rem > 0 else None
             self.tail_v = mx.contiguous(self.tail_v[..., :rem, :]) if rem > 0 else None
         self.offset = new_offset
-        if self.index_keys is not None:
+        if self.compact_indexer:
+            ratio = self.index_block_ratio or QSA_BLOCK_TOKENS
+            total_blk = self._idx_total_blk_count()
+            new_blk = min(total_blk, self.offset // ratio)
+            if new_blk < self._idx_comm_count:
+                self._idx_blk_stage = None
+                if new_blk == 0:
+                    self._idx_comm_count = 0
+                    self._idx_comm_bf16 = None
+                    self._idx_comm_q = None
+                    self._idx_comm_scales = None
+                    self._idx_comm_biases = None
+                else:
+                    if self._idx_comm_bf16 is not None:
+                        self._idx_comm_bf16 = mx.contiguous(self._idx_comm_bf16[:, :, :new_blk, :])
+                    if self._idx_comm_q is not None:
+                        self._idx_comm_q = mx.contiguous(self._idx_comm_q[:new_blk])
+                        self._idx_comm_scales = mx.contiguous(self._idx_comm_scales[:new_blk])
+                        self._idx_comm_biases = mx.contiguous(self._idx_comm_biases[:new_blk])
+                    self._idx_comm_count = new_blk
+            elif new_blk == self._idx_comm_count:
+                self._idx_blk_stage = None
+            elif self._idx_blk_stage is not None and new_blk < total_blk:
+                keep_st = new_blk - self._idx_comm_count
+                self._idx_blk_stage = mx.contiguous(self._idx_blk_stage[:, :, :keep_st, :])
+
+            if self._index_raw_tail is not None:
+                if self.offset > self._index_tail_start:
+                    keep_t = self.offset - self._index_tail_start
+                    self._index_raw_tail = mx.contiguous(self._index_raw_tail[:, :keep_t])
+                    self._index_pos_tail = mx.contiguous(self._index_pos_tail[..., :keep_t])
+                    self._index_total_len = self.offset
+                else:
+                    rem_tok = self.offset - new_blk * ratio
+                    if rem_tok > 0:
+                        self._index_raw_tail = mx.zeros(
+                            (1, rem_tok, self._index_raw_tail.shape[-1]),
+                            dtype=self._index_raw_tail.dtype,
+                        )
+                        p_shape = (*self._index_pos_tail.shape[:-1], rem_tok)
+                        self._index_pos_tail = mx.zeros(p_shape, dtype=self._index_pos_tail.dtype)
+                        self._index_tail_start = new_blk * ratio
+                        self._index_total_len = self.offset
+                    else:
+                        self._index_raw_tail = None
+                        self._index_pos_tail = None
+                        self._index_tail_start = new_blk * ratio
+                        self._index_total_len = new_blk * ratio
+            else:
+                self._index_tail_start = min(self._index_tail_start, new_blk * ratio)
+                self._index_total_len = min(self._index_total_len, self.offset)
+        elif self.index_keys is not None:
             self.index_keys = self.index_keys[:, : self.offset]
             self.index_position_ids = self.index_position_ids[..., : self.offset]
-        self.clear_index_blocks()
+            self.clear_index_blocks()
+        else:
+            self.clear_index_blocks()
         return n
 
     def make_mask(self, *args, **kwargs):
@@ -1515,6 +1736,17 @@ class MFlashSsdQsaCache(_BaseCache):
             total += self.index_keys.nbytes + self.index_position_ids.nbytes
         if self.index_block_keys is not None:
             total += self.index_block_keys.nbytes
+        for arr in (
+            self._index_raw_tail,
+            self._index_pos_tail,
+            self._idx_comm_bf16,
+            self._idx_comm_q,
+            self._idx_comm_scales,
+            self._idx_comm_biases,
+            self._idx_blk_stage,
+        ):
+            if arr is not None:
+                total += arr.nbytes
         return total
 
     def ssd_bytes(self) -> int:
@@ -2590,6 +2822,23 @@ class MFlashSsdQsaCache(_BaseCache):
         self.append_kv(keys, values)
         return self.fetch_all()
 
+    @staticmethod
+    def _export_mx_meta(arr: Optional[mx.array]) -> Optional[np.ndarray]:
+        if arr is None:
+            return None
+        if arr.dtype == mx.bfloat16:
+            return np.array(arr.view(mx.uint16))
+        return np.array(arr)
+
+    @staticmethod
+    def _restore_mx_meta(val: Any) -> Optional[mx.array]:
+        if val is None:
+            return None
+        arr_np = np.asarray(val)
+        if arr_np.dtype == np.uint16:
+            return mx.array(arr_np).view(mx.bfloat16)
+        return mx.array(arr_np)
+
     def export_metadata(self) -> dict[str, Any]:
         return {
             "layer_idx": self.layer_idx,
@@ -2597,17 +2846,25 @@ class MFlashSsdQsaCache(_BaseCache):
             "quant_bits": self.quant_bits,
             "kv_group_size": self.kv_group_size,
             "ssd_pages": list(self.ssd_pages),
-            "tail_k": None if self.tail_k is None else np.array(self.tail_k.view(mx.uint16)),
-            "tail_v": None if self.tail_v is None else np.array(self.tail_v.view(mx.uint16)),
-            "scales": None if self._scales_mx is None else np.array(self._scales_mx.view(mx.uint16)),
-            "index_keys": None if self.index_keys is None else np.array(self.index_keys.view(mx.uint16)),
-            "index_position_ids": None
-            if self.index_position_ids is None
-            else np.array(self.index_position_ids),
-            "index_block_keys": None
-            if self.index_block_keys is None
-            else np.array(self.index_block_keys.view(mx.uint16)),
+            "tail_k": self._export_mx_meta(self.tail_k),
+            "tail_v": self._export_mx_meta(self.tail_v),
+            "scales": self._export_mx_meta(self._scales_mx),
+            "index_keys": self._export_mx_meta(self.index_keys),
+            "index_position_ids": self._export_mx_meta(self.index_position_ids),
+            "index_block_keys": self._export_mx_meta(self.index_block_keys),
             "index_block_ratio": self.index_block_ratio,
+            "compact_indexer": self.compact_indexer,
+            "index_quant_bits": self.index_quant_bits,
+            "index_total_len": self._index_total_len,
+            "index_tail_start": self._index_tail_start,
+            "index_raw_tail": self._export_mx_meta(self._index_raw_tail),
+            "index_pos_tail": self._export_mx_meta(self._index_pos_tail),
+            "idx_comm_count": self._idx_comm_count,
+            "idx_comm_bf16": self._export_mx_meta(self._idx_comm_bf16),
+            "idx_comm_q": self._export_mx_meta(self._idx_comm_q),
+            "idx_comm_scales": self._export_mx_meta(self._idx_comm_scales),
+            "idx_comm_biases": self._export_mx_meta(self._idx_comm_biases),
+            "idx_blk_stage": self._export_mx_meta(self._idx_blk_stage),
         }
 
     def restore_metadata(self, meta: dict[str, Any]) -> None:
@@ -2620,26 +2877,35 @@ class MFlashSsdQsaCache(_BaseCache):
                 raise ValueError(
                     f"Metadata kv_group_size={meta['kv_group_size']} != cache kv_group_size={self.kv_group_size}"
                 )
+        if "compact_indexer" in meta and bool(meta["compact_indexer"]) != self.compact_indexer:
+            raise ValueError(
+                f"Metadata compact_indexer={meta['compact_indexer']} != cache compact_indexer={self.compact_indexer}"
+            )
+        if "index_quant_bits" in meta and int(meta["index_quant_bits"]) != self.index_quant_bits:
+            raise ValueError(
+                f"Metadata index_quant_bits={meta['index_quant_bits']} != cache index_quant_bits={self.index_quant_bits}"
+            )
         self.offset = int(meta["offset"])
         self._sync_pages_buf_set(meta["ssd_pages"])
         self._last_decode_raw = None
         self._last_decode_gids = None
-        self.tail_k = None if meta["tail_k"] is None else mx.array(meta["tail_k"]).view(mx.bfloat16)
-        self.tail_v = None if meta["tail_v"] is None else mx.array(meta["tail_v"]).view(mx.bfloat16)
-        sc = meta.get("scales")
-        self._scales_mx = None if sc is None else mx.array(sc).view(mx.bfloat16)
-        self.index_keys = (
-            None if meta["index_keys"] is None else mx.array(meta["index_keys"]).view(mx.bfloat16)
-        )
-        self.index_position_ids = (
-            None if meta["index_position_ids"] is None else mx.array(meta["index_position_ids"])
-        )
-        self.index_block_keys = (
-            None
-            if meta["index_block_keys"] is None
-            else mx.array(meta["index_block_keys"]).view(mx.bfloat16)
-        )
+        self.tail_k = self._restore_mx_meta(meta["tail_k"])
+        self.tail_v = self._restore_mx_meta(meta["tail_v"])
+        self._scales_mx = self._restore_mx_meta(meta.get("scales"))
+        self.index_keys = self._restore_mx_meta(meta["index_keys"])
+        self.index_position_ids = self._restore_mx_meta(meta["index_position_ids"])
+        self.index_block_keys = self._restore_mx_meta(meta["index_block_keys"])
         self.index_block_ratio = meta["index_block_ratio"]
+        self._index_total_len = int(meta.get("index_total_len", self.offset))
+        self._index_tail_start = int(meta.get("index_tail_start", self._index_total_len))
+        self._index_raw_tail = self._restore_mx_meta(meta.get("index_raw_tail"))
+        self._index_pos_tail = self._restore_mx_meta(meta.get("index_pos_tail"))
+        self._idx_comm_count = int(meta.get("idx_comm_count", 0))
+        self._idx_comm_bf16 = self._restore_mx_meta(meta.get("idx_comm_bf16"))
+        self._idx_comm_q = self._restore_mx_meta(meta.get("idx_comm_q"))
+        self._idx_comm_scales = self._restore_mx_meta(meta.get("idx_comm_scales"))
+        self._idx_comm_biases = self._restore_mx_meta(meta.get("idx_comm_biases"))
+        self._idx_blk_stage = self._restore_mx_meta(meta.get("idx_blk_stage"))
 
 
 _PATCHED = False
@@ -2654,6 +2920,105 @@ def install_qwen4_ssd_hook() -> None:
     orig_call = Qwen4ExpAttention.__call__
     orig_bi_qsa = Qwen4ExpBatchInvariantForward._qsa_attention
     orig_lm_call = Qwen4ExpLanguageModel.__call__
+    orig_select_from_projected = Qwen4ExpQSAIndexer.select_from_projected
+
+    def ssd_aware_select_from_projected(
+        self: Qwen4ExpQSAIndexer,
+        qk: mx.array,
+        cache: Optional[Any],
+        position_ids: Optional[mx.array],
+    ):
+        if (
+            not isinstance(cache, MFlashSsdQsaCache)
+            or not cache.compact_indexer
+            or qk.shape[0] != 1
+            or getattr(cache, "left_padding", None) is not None
+        ):
+            return orig_select_from_projected(self, qk, cache, position_ids)
+
+        batch, seq_len, _ = qk.shape
+        past_len = cache._index_total_len
+        if position_ids is None:
+            position_ids = self._default_position_ids(batch, past_len, seq_len)
+
+        qk = qk.reshape(batch, seq_len, self.n_heads + self.kv_heads, self.head_dim)
+        query = qk[:, :, : self.n_heads]
+        raw_keys = qk[:, :, self.n_heads :].squeeze(2)
+        query = self.q_layernorm(query).transpose(0, 2, 1, 3)
+
+        key_len, tail_start, tail_keys, tail_pos = cache.append_compact_indexer_raw(
+            raw_keys, position_ids
+        )
+        max_complete_blocks = key_len // self.compress_ratio
+        first_new_block = (
+            cache._idx_total_blk_count()
+            if cache.index_block_ratio == self.compress_ratio
+            else 0
+        )
+
+        new_blocks: Optional[mx.array] = None
+        if max_complete_blocks > first_new_block:
+            new_token_start = first_new_block * self.compress_ratio
+            complete_key_len = max_complete_blocks * self.compress_ratio
+            rel_start = new_token_start - tail_start
+            rel_end = complete_key_len - tail_start
+            pooled_keys = tail_keys[:, rel_start:rel_end].reshape(
+                batch,
+                max_complete_blocks - first_new_block,
+                self.compress_ratio,
+                self.head_dim,
+            )
+            pooled_keys = mx.expand_dims(
+                self.k_layernorm(
+                    mx.mean(pooled_keys.astype(mx.float32), axis=2).astype(raw_keys.dtype)
+                ),
+                axis=1,
+            )
+            rel_pos = (
+                mx.arange(first_new_block, max_complete_blocks, dtype=mx.int32)
+                * self.compress_ratio
+                - tail_start
+            )
+            block_position_ids = tail_pos[..., rel_pos]
+            new_blocks = self._apply_rope(pooled_keys, block_position_ids)
+        cache.append_compact_index_blocks(new_blocks, self.compress_ratio)
+
+        if seq_len == 1 and max_complete_blocks <= self.block_topk:
+            return None
+
+        query = self._apply_rope(query, position_ids)
+        scores = cache.score_compact_index_blocks(query, max_complete_blocks)
+        scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(self.head_dim)
+
+        left_padding = mx.zeros((batch,), dtype=mx.int32)
+        block_ids = mx.arange(max_complete_blocks, dtype=mx.int32)
+        query_ends = past_len + mx.arange(seq_len, dtype=mx.int32) + 1
+        visible_counts = mx.maximum(query_ends[None], 0)
+        complete_counts = visible_counts // self.compress_ratio
+        valid_blocks = block_ids[None, None] < complete_counts[..., None]
+        scores = mx.where(valid_blocks, scores, -mx.inf)
+        if max_complete_blocks < self.block_topk:
+            scores = mx.pad(
+                scores,
+                [(0, 0), (0, 0), (0, self.block_topk - max_complete_blocks)],
+                constant_values=-mx.inf,
+            )
+        selected_blocks = mx.argpartition(scores, kth=-self.block_topk, axis=-1)[
+            ..., -self.block_topk :
+        ].astype(mx.int32)
+        selected_blocks = mx.where(
+            selected_blocks < complete_counts[..., None], selected_blocks, -1
+        )
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            selected_blocks=selected_blocks,
+            query_ends=mx.broadcast_to(query_ends[None], (batch, seq_len)),
+            complete_counts=complete_counts,
+            left_padding=left_padding,
+            key_len=key_len,
+            zero_padding=True,
+        )
 
     def _prepare_qkv_for_ssd(
         attn: Qwen4ExpAttention,
@@ -3054,6 +3419,7 @@ def install_qwen4_ssd_hook() -> None:
     Qwen4ExpAttention.__call__ = ssd_aware_call
     Qwen4ExpBatchInvariantForward._qsa_attention = ssd_aware_bi_qsa
     Qwen4ExpLanguageModel.__call__ = ssd_aware_lm_call
+    Qwen4ExpQSAIndexer.select_from_projected = ssd_aware_select_from_projected
     _PATCHED = True
 
 
@@ -3064,6 +3430,8 @@ def make_qwen4_ssd_cache(
     config: Optional[MFlashSsdConfig] = None,
     quant_bits: int = 16,
     kv_group_size: int = 64,
+    compact_indexer: bool = True,
+    index_quant_bits: int = 16,
     warm_writes: bool = True,
     gpu_direct_hit: bool = False,
     sparse_prefill: bool = True,
@@ -3074,6 +3442,8 @@ def make_qwen4_ssd_cache(
     if config is not None:
         quant_bits = config.quant_bits
         kv_group_size = config.kv_group_size
+        compact_indexer = config.compact_indexer
+        index_quant_bits = config.index_quant_bits
         warm_writes = config.warm_writes
         gpu_direct_hit = config.gpu_direct_hit
         sparse_prefill = config.sparse_prefill
@@ -3099,6 +3469,8 @@ def make_qwen4_ssd_cache(
                 head_dim=args.head_dim,
                 quant_bits=quant_bits,
                 kv_group_size=kv_group_size,
+                compact_indexer=compact_indexer,
+                index_quant_bits=index_quant_bits,
                 warm_writes=warm_writes,
                 gpu_direct_hit=gpu_direct_hit,
                 sparse_prefill=sparse_prefill,
@@ -3122,6 +3494,8 @@ def create_qwen4_ssd_session(
             store_path=config.store_path,
             quant_bits=config.quant_bits,
             kv_group_size=config.kv_group_size,
+            compact_indexer=config.compact_indexer,
+            index_quant_bits=config.index_quant_bits,
             warm_writes=config.warm_writes,
             gpu_direct_hit=config.gpu_direct_hit,
             sparse_prefill=config.sparse_prefill,

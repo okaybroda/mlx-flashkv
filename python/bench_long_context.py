@@ -88,10 +88,21 @@ def analytical_ram_qsa_kv_mib(caches: list[Any], total_tokens: int) -> float:
         return 0.0
     indexer_bytes = 0
     for c in qsa_caches:
-        for attr in ("index_keys", "index_position_ids", "index_block_keys"):
-            arr = getattr(c, attr, None)
-            if arr is not None:
-                indexer_bytes += int(arr.nbytes)
+        if getattr(c, "compact_indexer", False) and c.index_keys is None:
+            ratio = int(c.index_block_ratio or 4)
+            idx_dim = 128
+            if c._idx_comm_q is not None:
+                idx_dim = int(c._idx_comm_q.shape[1]) * 4
+            elif c._idx_comm_bf16 is not None:
+                idx_dim = int(c._idx_comm_bf16.shape[-1])
+            elif c._index_raw_tail is not None:
+                idx_dim = int(c._index_raw_tail.shape[-1])
+            indexer_bytes += total_tokens * (idx_dim * 2 + 4) + (total_tokens // ratio) * idx_dim * 2
+        else:
+            for attr in ("index_keys", "index_position_ids", "index_block_keys"):
+                arr = getattr(c, attr, None)
+                if arr is not None:
+                    indexer_bytes += int(arr.nbytes)
     kv_ram_bytes = sum(2 * c.num_kv_heads * total_tokens * c.head_dim * 2 for c in qsa_caches)
     return (kv_ram_bytes + indexer_bytes) / (1024 * 1024)
 
@@ -166,6 +177,8 @@ def main() -> None:
     parser.add_argument("--output", type=str, default=DEFAULT_RESULTS_PATH)
     parser.add_argument("--quant-bits", type=int, default=8, choices=[4, 8, 16])
     parser.add_argument("--kv-group-size", type=int, default=64, choices=[32, 64, 128, 256])
+    parser.add_argument("--index-quant-bits", type=int, default=16, choices=[8, 16])
+    parser.add_argument("--no-compact-indexer", action="store_true")
     parser.add_argument("--hot-pool-mib", type=int, default=128)
     parser.add_argument("--gpu-direct", action="store_true", help="Enable #4b GPU-Direct zero-sync hits")
     parser.add_argument("--no-warm-writes", action="store_true")
@@ -208,6 +221,8 @@ def main() -> None:
         store_path=args.store_path,
         quant_bits=args.quant_bits,
         kv_group_size=args.kv_group_size,
+        compact_indexer=not args.no_compact_indexer,
+        index_quant_bits=args.index_quant_bits,
         warm_writes=not args.no_warm_writes,
         gpu_direct_hit=args.gpu_direct,
         sparse_prefill=not args.no_sparse_prefill,
@@ -222,6 +237,8 @@ def main() -> None:
         "config": {
             "quant_bits": cfg.quant_bits,
             "kv_group_size": cfg.kv_group_size,
+            "compact_indexer": cfg.compact_indexer,
+            "index_quant_bits": cfg.index_quant_bits,
             "warm_writes": cfg.warm_writes,
             "gpu_direct_hit": cfg.gpu_direct_hit,
             "sparse_prefill": cfg.sparse_prefill,
