@@ -15,6 +15,7 @@ from mflashkv_mac import MFlashKvEngine
 from mlx_qwen4_ssd import (
     MFlashSsdConfig,
     MFlashSsdQsaCache,
+    PromptLookupDrafter,
     QSA_BLOCK_TOKENS,
     open_mlx_zero_copy_engine,
 )
@@ -1692,6 +1693,285 @@ def test_compact_and_quantized_indexer() -> None:
     print(f"[PASS] test_compact_and_quantized_indexer (bf16 bit-exact, 8-bit overlap={mean_overlap:.3f}, trim+persist)")
 
 
+def test_speculative_cache_transaction() -> None:
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    rng = np.random.default_rng(2026)
+    scale = HEAD_DIM**-0.5
+
+    # Part A: Deferred SSD flush across page boundaries + commit + abort across quant_bits=(16, 8, 4)
+    for qb, gs in ((16, 64), (8, 32), (4, 64)):
+        if os.path.exists(STORE_PATH):
+            os.remove(STORE_PATH)
+        eng = open_mlx_zero_copy_engine(
+            STORE_PATH,
+            block_bytes=BLOCK_BYTES,
+            cache_slots=256,
+            max_disk_bytes=128 * 1024 * 1024,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=qb,
+        )
+        try:
+            cache = MFlashSsdQsaCache(
+                engine=eng,
+                layer_idx=0,
+                num_kv_heads=NUM_KV_HEADS,
+                head_dim=HEAD_DIM,
+                quant_bits=qb,
+                kv_group_size=gs,
+                warm_writes=True,
+                gpu_direct_hit=True,
+                compact_indexer=True,
+                index_quant_bits=16,
+            )
+            ref = QSAKVCache()
+            tpp = cache.tokens_per_page
+            # Leave (tpp - 2) tokens in tail so appending L=6 crosses a page boundary
+            n_init = 6 * tpp + (tpp - 2)
+            k0, v0 = make_kv(rng, n_init)
+            cache.append_kv(k0, v0)
+            ref.update_and_fetch(k0, v0)
+
+            pre_pages = len(cache.ssd_pages)
+            pre_offset = cache.offset
+            pre_blocks = rng.integers(
+                0, 64, size=(1, 1, pre_offset // QSA_BLOCK_TOKENS, 4), dtype=np.int32
+            )
+            cache.append_compact_index_blocks(
+                mx.array(pre_blocks, dtype=mx.bfloat16), ratio=QSA_BLOCK_TOKENS
+            )
+
+            L = 6
+            K = 8
+            k_spec, v_spec = make_kv(rng, L)
+            q = mx.array(rng.normal(0.0, 0.5, size=(1, 16, L, HEAD_DIM)).astype(np.float32)).astype(
+                mx.bfloat16
+            )
+            picks_rows = []
+            for t in range(L):
+                avail = (pre_offset + t + 1) // QSA_BLOCK_TOKENS
+                assert avail >= K
+                row = np.sort(rng.choice(avail, size=K, replace=False)).astype(np.int32)
+                picks_rows.append(row)
+            sel_mx = mx.array(np.stack(picks_rows, axis=0)[None, ...], dtype=mx.int32)
+
+            # Sequential single-token reference on dense QSAKVCache + masked SDPA
+            txn = start_speculative_cache([cache], L)
+            assert cache.is_speculating is True
+            prev_tk, prev_tv = cache.tail_k, cache.tail_v
+            cache.append_kv(k_spec, v_spec)
+            new_idx_cnt = (cache.offset // QSA_BLOCK_TOKENS) - (pre_offset // QSA_BLOCK_TOKENS)
+            if new_idx_cnt > 0:
+                cache.append_compact_index_blocks(
+                    mx.array(
+                        rng.integers(0, 64, size=(1, 1, new_idx_cnt, 4), dtype=np.int32),
+                        dtype=mx.bfloat16,
+                    ),
+                    ratio=QSA_BLOCK_TOKENS,
+                )
+            assert len(cache.ssd_pages) == pre_pages, "expected deferred SSD flush during speculation"
+            assert cache.offset == pre_offset + L
+
+            out_ssd = cache.attend_sparse_qsa_verify(
+                q, sel_mx, pre_offset, prev_tk, prev_tv, k_spec, v_spec, scale
+            )
+            rk_all, rv_all = ref.update_and_fetch(k_spec, v_spec)
+            ref_outs = []
+            for t in range(L):
+                tot_t = pre_offset + t + 1
+                sel_idx: list[int] = []
+                for b_id in picks_rows[t].tolist():
+                    sel_idx.extend(range(b_id * QSA_BLOCK_TOKENS, (b_id + 1) * QSA_BLOCK_TOKENS))
+                rem_t = tot_t % QSA_BLOCK_TOKENS
+                if rem_t > 0:
+                    sel_idx.extend(range(tot_t - rem_t, tot_t))
+                idx_mx = mx.array(sel_idx, dtype=mx.int32)
+                ref_outs.append(
+                    mx.fast.scaled_dot_product_attention(
+                        q[:, :, t : t + 1, :],
+                        rk_all[:, :, idx_mx, :],
+                        rv_all[:, :, idx_mx, :],
+                        scale=scale,
+                        mask=None,
+                    )
+                )
+            out_ref = mx.concatenate(ref_outs, axis=2)
+            mx.eval(out_ssd, out_ref)
+            if qb == 16:
+                assert np.array_equal(
+                    np.array(out_ssd.view(mx.uint16), copy=False),
+                    np.array(out_ref.view(mx.uint16), copy=False),
+                ), "bf16 speculative verify mismatch vs bit-exact reference"
+            else:
+                diff = float(mx.max(mx.abs(out_ssd.astype(mx.float32) - out_ref.astype(mx.float32))).item())
+                if qb == 8:
+                    assert diff < 0.02, f"u8_g32 speculative verify diff={diff}"
+                else:
+                    assert diff < 0.15, f"u4_g64 speculative verify diff={diff}"
+
+            # Commit keep=2 (crosses the page boundary (tpp-2)+2 = tpp!)
+            txn.commit([2])
+            assert cache.is_speculating is False
+            assert cache.offset == pre_offset + 2
+            assert len(cache.ssd_pages) == pre_pages + 1, "expected page flush on commit"
+            if qb == 16:
+                fk, fv = cache.fetch_all()
+                assert_kv_equal(rk_all[:, :, : cache.offset, :], rv_all[:, :, : cache.offset, :], fk, fv, "commit bf16")
+
+            # Abort test: start transaction, append 6 tokens, abort cleanly
+            pages_before_abort = len(cache.ssd_pages)
+            off_before_abort = cache.offset
+            idx_before_abort = cache._idx_total_blk_count()
+            txn2 = start_speculative_cache([cache], L)
+            k_ab, v_ab = make_kv(rng, L)
+            cache.append_kv(k_ab, v_ab)
+            cache.append_compact_index_blocks(
+                mx.array(rng.integers(0, 64, size=(1, 1, 2, 4), dtype=np.int32), dtype=mx.bfloat16),
+                ratio=QSA_BLOCK_TOKENS,
+            )
+            assert len(cache.ssd_pages) == pages_before_abort
+            txn2.abort()
+            assert cache.is_speculating is False
+            assert cache.offset == off_before_abort
+            assert len(cache.ssd_pages) == pages_before_abort
+            assert cache._idx_total_blk_count() == idx_before_abort
+        finally:
+            eng.close()
+
+    # Part B: Dynamic zero-copy mlx_block_to_slot inside attend_sparse_qsa_verify under spill
+    if os.path.exists(STORE_PATH):
+        os.remove(STORE_PATH)
+    eng = open_mlx_zero_copy_engine(
+        STORE_PATH,
+        block_bytes=BLOCK_BYTES,
+        cache_slots=256,
+        max_disk_bytes=128 * 1024 * 1024,
+        num_kv_heads=NUM_KV_HEADS,
+        head_dim=HEAD_DIM,
+        quant_bits=16,
+    )
+    try:
+        ssd0 = MFlashSsdQsaCache(
+            engine=eng,
+            layer_idx=0,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=16,
+            warm_writes=True,
+            gpu_direct_hit=True,
+            async_prefetch=True,
+        )
+        ssd1 = MFlashSsdQsaCache(
+            engine=eng,
+            layer_idx=1,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=16,
+            warm_writes=True,
+            gpu_direct_hit=True,
+            async_prefetch=True,
+        )
+        ssd0._next_qsa_cache = ssd1
+        ssd1._next_qsa_cache = ssd0
+        ref0 = QSAKVCache()
+
+        n_toks = 180 * ssd0.tokens_per_page + 6
+        k0, v0 = make_kv(rng, n_toks)
+        k1, v1 = make_kv(rng, n_toks)
+        ref0.update_and_fetch(k0, v0)
+        ssd0.append_kv(k0, v0)
+        ssd1.append_kv(k1, v1)
+        assert eng.eviction_count() > 0
+
+        L, K = 6, 12  # L*K = 72 <= 256//2
+        k_sp, v_sp = make_kv(rng, L)
+        q = mx.array(rng.normal(0.0, 0.5, size=(1, 16, L, HEAD_DIM)).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+        b2s_np = np.array(eng.mlx_block_to_slot, copy=False)
+        evicted_qsa = [
+            i * ssd0.qsa_per_page for i, gid in enumerate(ssd0.ssd_pages) if b2s_np[gid] == 0xFFFFFFFF
+        ]
+        resident_qsa = [
+            i * ssd0.qsa_per_page for i, gid in enumerate(ssd0.ssd_pages) if b2s_np[gid] != 0xFFFFFFFF
+        ]
+        base_picks = np.array(evicted_qsa[:6] + resident_qsa[:6], dtype=np.int32)
+        picks_mx = mx.array(np.broadcast_to(base_picks[None, None, :], (1, L, K)), dtype=mx.int32)
+
+        txn = start_speculative_cache([ssd0], L)
+        prev_tk, prev_tv = ssd0.tail_k, ssd0.tail_v
+        past_off = ssd0.offset
+        ssd0.append_kv(k_sp, v_sp)
+        out_dyn = ssd0.attend_sparse_qsa_verify(
+            q, picks_mx, past_off, prev_tk, prev_tv, k_sp, v_sp, scale
+        )
+        assert ssd0.dynamic_gpu_gather_calls == 1
+        assert ssd0.gpu_direct_decode_calls == 0
+
+        rk, rv = ref0.update_and_fetch(k_sp, v_sp)
+        ref_outs = []
+        for t in range(L):
+            tot_t = past_off + t + 1
+            sel_idx = []
+            for b_id in base_picks.tolist():
+                sel_idx.extend(range(b_id * QSA_BLOCK_TOKENS, (b_id + 1) * QSA_BLOCK_TOKENS))
+            rem_t = tot_t % QSA_BLOCK_TOKENS
+            if rem_t > 0:
+                sel_idx.extend(range(tot_t - rem_t, tot_t))
+            idx_mx = mx.array(sel_idx, dtype=mx.int32)
+            ref_outs.append(
+                mx.fast.scaled_dot_product_attention(
+                    q[:, :, t : t + 1, :],
+                    rk[:, :, idx_mx, :],
+                    rv[:, :, idx_mx, :],
+                    scale=scale,
+                    mask=None,
+                )
+            )
+        out_ref = mx.concatenate(ref_outs, axis=2)
+        mx.eval(out_dyn, out_ref)
+        assert np.array_equal(
+            np.array(out_dyn.view(mx.uint16), copy=False),
+            np.array(out_ref.view(mx.uint16), copy=False),
+        ), "dynamic spill verify mismatch vs bf16 reference"
+        txn.commit([3])
+        assert ssd0.offset == past_off + 3
+        fk, fv = ssd0.fetch_all()
+        assert_kv_equal(rk[:, :, : ssd0.offset, :], rv[:, :, : ssd0.offset, :], fk, fv, "spill commit bf16")
+    finally:
+        eng.close()
+    print("[PASS] test_speculative_cache_transaction (defer-flush, commit/abort, dynamic spill verify)")
+
+
+def test_prompt_lookup_drafter() -> None:
+    d = PromptLookupDrafter(min_ngram=3, max_ngram=6, max_draft=6, cooldown_on_reject=2)
+    d.feed([1, 2, 3, 4, 5, 6, 7, 10, 11, 1, 2, 3, 4])
+    draft, matched_n = d.propose()
+    assert matched_n == 4, f"expected n=4 match, got {matched_n}"
+    assert draft == [5, 6, 7, 10, 11, 1], f"unexpected draft={draft}"
+
+    # Verify self-match exclusion when sequence has only appeared once
+    d_once = PromptLookupDrafter(min_ngram=3, max_ngram=5, max_draft=5)
+    d_once.feed([100, 101, 102, 103, 104])
+    assert d_once.propose() == ([], 0)
+
+    # n=3 match picks most recent prior occurrence and caps at 4 tokens
+    d.feed([99, 1, 2, 3])
+    draft3, n3 = d.propose()
+    assert n3 == 3 and draft3 == [4, 99, 1, 2], f"got n3={n3}, draft3={draft3}"
+
+    # Cooldown skips n=3 matches but still permits n>=4 matches, then clears
+    d.record_outcome(0, 4)
+    assert d.propose() == ([], 0), "cooldown should suppress n=3 match"
+    d.feed([4])  # now suffix is [1, 2, 3, 4] (n=4), most recent prior ended at pos=13
+    draft4_cd, n4_cd = d.propose()
+    assert n4_cd == 4 and draft4_cd == [99, 1, 2, 3, 4], f"got n4={n4_cd}, draft4={draft4_cd}"
+    d.record_outcome(3, 6)
+    assert d._cooldown == 0
+    print("[PASS] test_prompt_lookup_drafter (longest ngram, self-exclude, MoE caps, cooldown)")
+
+
 if __name__ == "__main__":
     try:
         for zc in [False, True]:
@@ -1711,6 +1991,8 @@ if __name__ == "__main__":
         test_dynamic_gpu_direct_and_b2s_eviction()
         test_int4_ssd_quantization()
         test_compact_and_quantized_indexer()
+        test_speculative_cache_transaction()
+        test_prompt_lookup_drafter()
         print("ALL QWEN4 SSD UNIT TESTS PASSED")
     finally:
         if os.path.exists(STORE_PATH):

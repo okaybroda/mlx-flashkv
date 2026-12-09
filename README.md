@@ -22,8 +22,9 @@ A Mac-native split-phase NVMe SSD KV-cache offloading engine for **Apple Silicon
    - **`async_prefetch=True`**: Zero-NumPy next-layer SSD block prefetch (`prefetch_qsa_raw`) overlapped asynchronously with current-layer Metal gather and DeltaNet execution under SSD spill.
    - **`ple_cache_rows=65536`**: Caches hot mmap'd Qwen4 Per-Layer Embedding (PLE) rows in RAM across prefill and decode.
    - **`sparse_prefill=True`**: Multi-wave sparse prefill compaction fetching only QSA-selected prior blocks on SSD rather than full prefix history.
-4. **Native Qwen4 MTP & Cross-Turn Persistence (`generate_qwen4_mtp_ssd`, `src/kv_store.rs`)**:
-   - `load_qwen4_mtp_drafter()` and `generate_qwen4_mtp_ssd()` run batched `L=2..8` sparse verification (`attend_sparse_qsa_verify`) directly over `MFlashSsdQsaCache`. `engine.checkpoint()` persists the SSD block allocator and file header, while `MFlashSsdQsaCache.export_metadata()` / `restore_metadata()` persist QSA cache state across turns without re-prefilling history.
+4. **1:1 Lossless Speculative Decoding (`generate_qwen4_speculative_ssd`, `PromptLookupDrafter`, Native MTP) & Cross-Turn Persistence (`src/kv_store.rs`)**:
+   - Deferred-flush `SpeculativeCacheTransaction` hooks (`start_speculation`, `commit_speculation`, `abort_speculation`) on `MFlashSsdQsaCache` keep temporary draft KV purely in GPU memory until commit, paired with dynamic `mlx_block_to_slot` spill verification inside `attend_sparse_qsa_verify` (`880 → 180` dynamic verify calls under `32K` spill).
+   - `PromptLookupDrafter` + `generate_qwen4_speculative_ssd(mode="prompt_lookup")` use zero extra RAM (`3–6`-gram suffix index + MoE-aware cooldown) to reach **`85.62 tok/s`** (`exact` `bf16`) and **`88.42 tok/s`** (`u8_g32`) at `32K` with **`96/96` exact greedy parity**, while `load_qwen4_mtp_drafter()` / `generate_qwen4_mtp_ssd()` support native batched MTP. `engine.checkpoint()` and `export_metadata()` / `restore_metadata()` persist SSD KV state across turns.
 
 ## Building & Testing
 
@@ -83,6 +84,10 @@ engine, caches = create_qwen4_ssd_session(lm, cfg)
 try:
     # Single-token decode: pass `caches` directly to `lm(tokens, cache=caches)`
     ...
+    # Zero-RAM 1:1 lossless prompt-lookup speculative decode over SSD KV:
+    # from mlx_qwen4_ssd import generate_qwen4_speculative_ssd
+    # tokens, stats = generate_qwen4_speculative_ssd(lm, caches, prompt_ids, max_new_tokens=96, mode="prompt_lookup")
+    #
     # Optional native Qwen4 MTP speculative decode over the same SSD caches:
     # from mlx_qwen4_ssd import generate_qwen4_mtp_ssd, load_qwen4_mtp_drafter
     # draft_model = load_qwen4_mtp_drafter(model_view)
@@ -116,6 +121,7 @@ finally:
 | **8K Exact `bf16` vs RAM** | `oQ2.5e-mtp` intact VLM (`exact`, `256M`, `idx16`) | `8,192` | **`550.9` / `33.78–34.10 tok/s`** *(vs `31.65` RAM)* | **`5.33 MiB` vs `190.51 MiB` (`35.7×`)** | `15.97 GiB` | **`diff=0.0`** *(exact answer + EOS, `needle_ok=True`)* |
 | **32K Exact `bf16`** | `oQ2.5e-mtp` intact VLM (`exact`, `672M` / `512M` spill) | **`32,768`** | `504.1` / **`36.55–38.74 tok/s`** (`95.9%` P95 GPU) · `482.0` / **`33.24–33.62`** (`512M`) | `20.33 MiB` QSA (`0` evict @ `672M`, `641.09M` SSD) | `16.58–16.96 GiB` | **`64/64` exact (`diff=0.0`)** |
 | **32K `u8_g32` GPU-Direct (`512M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, `gs=32, idx=16`) | **`32,768`** | **`504.6` / `42.07–43.44 tok/s` (`91.7%` mean / `95.0%` P95 GPU)** | `60.55 MiB` QSA (`0` misses/evict, `320.47M` SSD) | `16.84 GiB` | **`62/64` exact vs `bf16`** (`diff=1.5625`) |
+| **32K Prompt-Lookup Speculative (`exact` / `u8_g32`)** | `oQ2.5e-mtp` intact VLM (`mode="prompt_lookup"`, `bf16 672M` / `512M` spill / `u8_g32 512M`) | **`32,768`** | `464.8` / **`85.62 tok/s`** (`bf16 672M`) · **`72.98`** (`512M` spill) · **`88.42`** (`u8_g32`) | `20.35 MiB` (`bf16`) / `60.61 MiB` (`u8_g32`) QSA (`0` extra draft RAM) | `16.80–17.11 GiB` | **`96/96` exact greedy (`2.08×–2.58×`, `87.4%` accept)** |
 | **32K SSD Spill (`128M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast, async_prefetch=True`) | **`32,768`** | `463.8` / **`26.30 tok/s`** (`66.0%` mean / `91%` max GPU) | `545K` misses / `557K` evictions (`320 MiB` SSD) | **`16.34 GiB`** | `64/64` exact greedy match (`needle_ok=True` in Round 8) |
 | **32K Moderate Spill (`256M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, dynamic `mlx_b2s`) | **`32,768`** | `483.7` / **`31.38–31.45 tok/s`** (`73.4%` mean / `90%` max GPU) | `206K` misses / `210K` evictions (`630` dynamic calls) | **`16.71 GiB`** | `64/64` exact greedy match vs `512M` reference |
 | **32K GPU-Direct (`512M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, wired `16.5G`) | **`32,768`** | **`516.5` / `40.79–41.43 tok/s` (`93.3%` mean GPU)** | `0` misses (`646,980` hits, `320 MiB` in `512M` pool) | **`15.60–16.35 GiB`** | `64/64` exact greedy match; `29.1 tok/s` (`88.0%` GPU) w/ MTP |

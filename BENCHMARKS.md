@@ -478,4 +478,41 @@ Measured on intact `Qwen4-35B-A3B-oQ2.5e-mtp` (`13.519 GiB` active, `mx.set_wire
 | **`u8_g32_32k_512m` (`512M`, `q8, gs32, idx16`)** | **`504.6 tok/s`** | **`41.77`** / **`42.07`** / **`43.44 tok/s`** | **`91.7%`** / **`95.0%`** / `95%` | `60.55M` / `320.47M` / `16.842G` | `650,504` / **`0`** / **`0`** | `1.5625` | **`62/64`** |
 | **`u8_g32_32k_256m` (`256M`, `q8, gs32, idx16`, spill)** | `487.3 tok/s` | `12.96` / `16.99` / `17.74 tok/s` | `47.0%` / `75.7%` / `90%` | `60.55M` / `320.47M` / `16.627G` | `755,496` / `73,512` / `77,638` | `1.5625` | `62/64` |
 
+---
+
+## Round 15 — 1:1 Lossless Speculative Decoding: Deferred-Flush Transactions & MoE-Aware Prompt Lookup (Intact VLM, `oQ2.5e-mtp`)
+
+Implemented zero-RAM lossless speculative decoding over SSD-offloaded QSA caches with bit-exact parity (`python/mlx_qwen4_ssd.py`, `python/test_qwen4_ssd.py`):
+1. **Transactional Speculative Defer-Flush (`MFlashSsdQsaCache`):** Native `SpeculativeCacheTransaction` hooks (`start_speculation`, `validate_speculation`, `commit_speculation`, `abort_speculation`, `_flush_pending_tail_pages`) keep unverified draft KV purely in GPU memory until commit (zero wasted SSD flushes, reads, or frees on rollback, plus a `trim()` page-boundary `tail_rem` fix when `new_offset % tokens_per_page == 0`).
+2. **Dynamic Spill Verification (`attend_sparse_qsa_verify`):** Added zero-copy `mlx_block_to_slot` dynamic GPU gather (`_dispatch_dynamic_gpu_gather` after `ensure_qsa_resident`) under SSD spill, cutting dynamic verify calls nearly `5×` (`880 → 180` at `32K` `512 MiB` spill).
+3. **Zero-RAM MoE-Aware Prompt Lookup (`PromptLookupDrafter` & `generate_qwen4_speculative_ssd`):** Incremental `3–6`-gram suffix index with recency-first lookup, self-match exclusion, MoE-aware draft caps, rejection cooldown, and fused quantized argmax (`fused_greedy_decode` / `speculative_argmax_from_hidden`), plus a chunked-prefill `prompt_tokens` position fix in `generate_qwen4_mtp_ssd`.
+
+Measured on intact `Qwen4-35B-A3B-oQ2.5e-mtp` (`13.519 GiB` active, `mx.set_wired_limit=16.50 GiB`, `max_new_tokens=96`, 50 ms `ioreg` decode GPU sampling):
+
+### Part A — `8,192` Tokens (`MFlashSsdConfig.exact`, `bf16`, `256 MiB` Pool)
+
+| Scenario | Mode | Prefill | Decode Overall / Steady / Tail-32 | Decode GPU (Mean / P95 / Max) | Accept / Tok-per-Step | Exact Parity |
+|---|---|---:|---:|---:|---:|---|
+| **`single_argmax_code_8k`** | Single (`argmax`) | `149.9` *(cold JIT)* | `40.42` / `41.69` / `42.37 tok/s` | `90.0%` / `96.5%` / `100%` | `1.00` | `96/96 (ref)` |
+| **`single_fused_code_8k`** | Single (`fused`) | `520.0` | `36.48` / **`42.55`** / `42.32 tok/s` | `80.6%` / `94.0%` / `95%` | `1.00` | **`96/96`** |
+| **`plookup_code_8k`** | Prompt Lookup (`<=6`) | `518.4` | `36.15` / `36.17` / **`77.73 tok/s`** | `46.9%` / `97.9%` / `100%` *(first-run JIT)* | `87.2%` / **`4.75`** | **`96/96`** |
+| **`mtp_b2_code_8k`** | Native MTP (`bs=2`) | `513.0` | **`41.80`** / **`42.70`** / `— tok/s` | `86.7%` / `97.5%` / `100%` | `90.0%` / `1.90 tok/rnd` | **`96/96`** |
+| **`mtp_b4_code_8k`** | Native MTP (`bs=4`) | `511.8` | `33.30` / `33.50` / `— tok/s` | `88.2%` / `93.2%` / `97%` | `40.5%` / `2.07 tok/rnd` | **`96/96`** |
+| **`single_fused_rag_8k`** | Single (`fused`) | `473.0` | `38.71` / `39.30` / `42.32 tok/s` | `87.1%` / `94.5%` / `95%` | `1.00` | `96/96 (ref)` |
+| **`plookup_rag_8k`** | Prompt Lookup (`<=6`) | **`536.6`** | **`62.56`** / **`62.99`** / **`96.20 tok/s`** | **`92.9%`** / **`97.1%`** / `98%` | `70.0%` / **`2.44`** | **`96/96`** |
+| **`single_fused_prose_8k`** | Single (`fused`) | `500.0` | `32.14` / `32.24` / `30.44 tok/s` | `79.8%` / `91.1%` / `94%` | `1.00` | `96/96 (ref)` |
+| **`plookup_prose_8k`** | Prompt Lookup (`<=6`) | **`539.3`** | **`44.56`** / **`44.79`** / **`43.16 tok/s`** | **`91.4%`** / **`96.0%`** / `98%` | `47.1%` / **`1.20`** | **`96/96`** |
+
+### Part B — `32,768` Tokens Code Edit
+
+| Scenario (`pool`) | Mode | Prefill | Decode Overall / Steady / Tail-32 | Decode GPU (Mean / P95 / Max) | QSA RAM / SSD / Peak | Hits / Misses / Evict (Dyn) | Accept / Tok-per-Step | Exact Parity |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`single_fused_code_32k_bf16_672m`** | Single (`fused`) | `468.9` | `41.11` / `41.23` / `41.45 tok/s` | `90.6%` / `95.5%` / `97%` | `20.35M` / `641.72M` / `16.690G` | `1,255,319` / `0` / `0` (`0`) | `1.00` | `96/96 (ref)` |
+| **`plookup_code_32k_bf16_672m`** | **Prompt Lookup** | `464.8` | **`83.97`** / **`85.62`** / `79.92 tok/s` | **`93.5%`** / **`100.0%`** / **`100%`** | `20.35M` / `641.72M` / `17.111G` | `1,255,319` / `0` / `0` (`0`) | `87.4%` / **`5.00`** | **`96/96`** *(`2.08×`)* |
+| **`single_fused_code_32k_bf16_512m`** | Single (`fused`) | `453.0` | `28.11` / `28.26` / `32.34 tok/s` | `77.3%` / `91.7%` / `100%` | `20.35M` / `641.72M` / `16.966G` | `1,509,570` / `69,217` / `77,539` (`880`) | `1.00` | `96/96` |
+| **`plookup_code_32k_bf16_512m`** | **Prompt Lookup** | `461.4` | **`71.96`** / **`72.98`** / `67.29 tok/s` | **`83.1%`** / `89.8%` / `100%` | `20.35M` / `641.72M` / `16.802G` | `1,321,201` / `69,241` / `77,543` (**`180`**) | `87.4%` / **`5.00`** | **`96/96`** *(`2.58×`)* |
+| **`single_fused_code_32k_u8_512m`** | Single (`fused`) | `468.4` | `40.45` / `41.11` / `41.88 tok/s` | `90.1%` / `94.0%` / `95%` | `60.61M` / `320.78M` / `16.863G` | `642,378` / `0` / `0` (`0`) | `1.00` | `96/96 (ref)` |
+| **`plookup_code_32k_u8_512m`** | **Prompt Lookup** | `467.0` | **`86.26`** / **`88.42`** / `82.89 tok/s` | **`93.9%`** / **`97.0%`** / `97%` | `60.61M` / `320.78M` / `16.875G` | `642,378` / `0` / `0` (`0`) | `87.4%` / **`5.00`** | **`96/96`** *(`2.15×`)* |
+
+
 
