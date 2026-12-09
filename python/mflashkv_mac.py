@@ -158,6 +158,30 @@ def _bind_lib(lib: ctypes.CDLL) -> None:
     ]
     lib.mfk_engine_plan_and_read_page_slots.restype = ctypes.c_int32
 
+    lib.mfk_engine_plan_and_read_qsa_raw.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.mfk_engine_plan_and_read_qsa_raw.restype = ctypes.c_int32
+
+    lib.mfk_engine_prefetch_blocks.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.mfk_engine_prefetch_blocks.restype = ctypes.c_int32
+
     lib.mfk_engine_submit_writes.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_uint64),
@@ -249,6 +273,10 @@ class MFlashKvEngine:
         self._scratch_elems = 0
         self._slot_scratch = None
         self._slot_scratch_cap = 0
+        self._raw_scratch_cap = 0
+        self._raw_slots = None
+        self._raw_sub = None
+        self._raw_pidx = None
 
     def _require_open(self) -> None:
         if not self._handle:
@@ -459,6 +487,75 @@ class MFlashKvEngine:
         if rc != 0:
             raise RuntimeError(f"plan_and_read_page_slots failed with code {rc}")
         return int(hits.value), int(misses.value)
+
+    def plan_and_read_qsa_raw(
+        self,
+        raw_qsa_i32,
+        ssd_pages_u64,
+        ssd_page_count: int,
+        qsa_per_page: int,
+    ):
+        """Filter/dedup raw QSA IDs and resolve SSD/LRU slots in one Rust call."""
+        self._require_open()
+        raw_count = int(raw_qsa_i32.size)
+        if raw_count == 0 or ssd_page_count == 0:
+            import numpy as np
+
+            empty = np.empty(0, dtype=np.uint32)
+            return empty, empty, empty, 0, 0, 0
+        if self._raw_scratch_cap < raw_count:
+            import numpy as np
+
+            self._raw_scratch_cap = max(raw_count, 512)
+            self._raw_slots = np.empty(self._raw_scratch_cap, dtype=np.uint32)
+            self._raw_sub = np.empty(self._raw_scratch_cap, dtype=np.uint32)
+            self._raw_pidx = np.empty(self._raw_scratch_cap, dtype=np.uint32)
+
+        valid_cnt = ctypes.c_uint32(0)
+        hits = ctypes.c_uint32(0)
+        misses = ctypes.c_uint32(0)
+        rc = self._lib.mfk_engine_plan_and_read_qsa_raw(
+            self._handle,
+            ctypes.c_void_p(int(raw_qsa_i32.ctypes.data)),
+            ctypes.c_uint32(raw_count),
+            ctypes.c_void_p(int(ssd_pages_u64.ctypes.data)),
+            ctypes.c_uint32(int(ssd_page_count)),
+            ctypes.c_uint32(int(qsa_per_page)),
+            ctypes.c_void_p(int(self._raw_slots.ctypes.data)),
+            ctypes.c_void_p(int(self._raw_sub.ctypes.data)),
+            ctypes.c_void_p(int(self._raw_pidx.ctypes.data)),
+            ctypes.byref(valid_cnt),
+            ctypes.byref(hits),
+            ctypes.byref(misses),
+        )
+        if rc != 0:
+            raise RuntimeError(f"plan_and_read_qsa_raw failed with code {rc}")
+        k = int(valid_cnt.value)
+        return (
+            self._raw_slots[:k],
+            self._raw_sub[:k],
+            self._raw_pidx[:k],
+            k,
+            int(hits.value),
+            int(misses.value),
+        )
+
+    def prefetch_blocks(self, global_ids_u64) -> int:
+        """Asynchronously prefetch cold block IDs into the LRU hot pool."""
+        self._require_open()
+        n = int(global_ids_u64.size)
+        if n == 0:
+            return 0
+        submitted = ctypes.c_uint32(0)
+        rc = self._lib.mfk_engine_prefetch_blocks(
+            self._handle,
+            ctypes.c_void_p(int(global_ids_u64.ctypes.data)),
+            ctypes.c_uint32(n),
+            ctypes.byref(submitted),
+        )
+        if rc != 0:
+            raise RuntimeError(f"prefetch_blocks failed with code {rc}")
+        return int(submitted.value)
 
     def write_blocks_warm(self, block_ids_u64, buffer_addr: int, out_slots_u32) -> None:
         """Write blocks to SSD AND populate the hot LRU pool immediately."""

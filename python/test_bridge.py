@@ -5,6 +5,11 @@ from __future__ import annotations
 import os
 import struct
 from pathlib import Path
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 from mflashkv_mac import MFlashKvEngine
 
 BLOCK_BYTES = 16384
@@ -86,6 +91,35 @@ def main() -> None:
             assert final_stats["peak_rss_mb"] < 128.0
             assert final_stats["file_mb"] <= 16.0
             print("Phase 2 (reopen + verify + LRU hit + disk cap) OK:", final_stats)
+
+        # 3. Reopen cold store, test async prefetch_blocks + single-call plan_and_read_qsa_raw
+        if np is not None:
+            with MFlashKvEngine(
+                db_path, block_bytes=BLOCK_BYTES, cache_slots=CACHE_SLOTS, max_disk_bytes=MAX_DISK_BYTES
+            ) as eng:
+                prefetch_ids = np.asarray(block_ids[:16], dtype=np.uint64)
+                submitted = eng.prefetch_blocks(prefetch_ids)
+                assert submitted == 16, f"expected 16 prefetched blocks, got {submitted}"
+                _, p_hits, p_misses = eng.submit_reads(block_ids[:16])
+                eng.finish_reads()
+                assert p_hits == 16 and p_misses == 0, (
+                    f"expected 16/0 hits/misses after prefetch, got {p_hits}/{p_misses}"
+                )
+
+                raw_qsa = np.asarray([-3, 8, 1, 1, 0, 999999, 5, 4, 64], dtype=np.int32)
+                slots, sub_idx, page_idx, valid_cnt, r_hits, r_misses = eng.plan_and_read_qsa_raw(
+                    raw_qsa, prefetch_ids, ssd_page_count=16, qsa_per_page=4
+                )
+                assert valid_cnt == 5, f"expected valid_cnt=5, got {valid_cnt}"
+                assert np.array_equal(page_idx, np.asarray([0, 0, 1, 1, 2], dtype=np.uint32))
+                assert np.array_equal(sub_idx, np.asarray([0, 1, 0, 1, 0], dtype=np.uint32))
+                assert r_hits + r_misses == 3
+                for slot, p_i in zip(slots.tolist(), page_idx.tolist()):
+                    mv = eng.slot_view(slot)
+                    h_exp, t_exp = expected_payload_tags(int(prefetch_ids[p_i]))
+                    assert struct.unpack("<Q", mv[:8])[0] == h_exp
+                    assert struct.unpack("<Q", mv[BLOCK_BYTES - 8 :])[0] == t_exp
+                print("Phase 3 (prefetch_blocks + plan_and_read_qsa_raw) OK")
     finally:
         if db_path.exists():
             db_path.unlink()

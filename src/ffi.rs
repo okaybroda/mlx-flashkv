@@ -559,6 +559,116 @@ pub extern "C" fn mfk_engine_write_blocks_warm(
 }
 
 #[no_mangle]
+pub extern "C" fn mfk_engine_plan_and_read_qsa_raw(
+    raw: *mut c_void,
+    raw_qsa_ids: *const i32,
+    raw_count: u32,
+    layer_ssd_pages: *const u64,
+    ssd_page_count: u32,
+    qsa_per_page: u32,
+    out_slots: *mut u32,
+    out_sub_idx: *mut u32,
+    out_page_idx: *mut u32,
+    out_valid_count: *mut u32,
+    out_hits: *mut u32,
+    out_misses: *mut u32,
+) -> i32 {
+    if raw.is_null() {
+        return -22;
+    }
+    if (raw_count > 0
+        && (raw_qsa_ids.is_null()
+            || out_slots.is_null()
+            || out_sub_idx.is_null()
+            || out_page_idx.is_null()))
+        || (ssd_page_count > 0 && layer_ssd_pages.is_null())
+    {
+        return -22;
+    }
+    let eng = unsafe { &mut *(raw as *mut MacKvEngine) };
+    let raw_slice = if raw_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(raw_qsa_ids, raw_count as usize) }
+    };
+    let pages_slice = if ssd_page_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(layer_ssd_pages, ssd_page_count as usize) }
+    };
+    let slots_slice = if raw_count == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(out_slots, raw_count as usize) }
+    };
+    let sub_slice = if raw_count == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(out_sub_idx, raw_count as usize) }
+    };
+    let pidx_slice = if raw_count == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(out_page_idx, raw_count as usize) }
+    };
+    match eng.plan_and_read_qsa_raw(
+        raw_slice,
+        pages_slice,
+        qsa_per_page as usize,
+        slots_slice,
+        sub_slice,
+        pidx_slice,
+    ) {
+        Ok((valid_count, hits, misses)) => {
+            if !out_valid_count.is_null() {
+                unsafe { *out_valid_count = valid_count as u32 };
+            }
+            if !out_hits.is_null() {
+                unsafe { *out_hits = hits as u32 };
+            }
+            if !out_misses.is_null() {
+                unsafe { *out_misses = misses as u32 };
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("mfk_engine_plan_and_read_qsa_raw failed: {e}");
+            -5
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mfk_engine_prefetch_blocks(
+    raw: *mut c_void,
+    global_ids: *const u64,
+    count: u32,
+    out_submitted: *mut u32,
+) -> i32 {
+    if raw.is_null() || (count > 0 && global_ids.is_null()) {
+        return -22;
+    }
+    let eng = unsafe { &mut *(raw as *mut MacKvEngine) };
+    let slice = if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(global_ids, count as usize) }
+    };
+    match eng.prefetch_blocks(slice) {
+        Ok(submitted) => {
+            if !out_submitted.is_null() {
+                unsafe { *out_submitted = submitted as u32 };
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("mfk_engine_prefetch_blocks failed: {e}");
+            -5
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn mfk_engine_eviction_count(raw: *const c_void) -> u64 {
     if raw.is_null() {
         return 0;

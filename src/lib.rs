@@ -457,11 +457,20 @@ impl MacKvEngine {
         slot as u64 * self.block_bytes as u64
     }
 
+    #[inline]
+    fn single_wave_cap(&self) -> usize {
+        let div = if self.planner.capacity() >= 256 { 3 } else { 2 };
+        ((self.planner.capacity().saturating_sub(2)) / div).max(1)
+    }
+
     pub fn alloc_blocks(&mut self, count: usize) -> Result<Vec<u64>, String> {
         self.store.alloc_blocks(count)
     }
 
     pub fn free_blocks(&mut self, block_ids: &[u64]) {
+        if self.pending_token.is_some() {
+            let _ = self.finish_reads();
+        }
         self.store.free_blocks(block_ids);
     }
 
@@ -615,7 +624,7 @@ impl MacKvEngine {
             self.finish_reads()
                 .map_err(|e| format!("finish_reads before write_blocks_warm failed: errno {e}"))?;
         }
-        let chunk_cap = ((self.planner.capacity().saturating_sub(2)) / 2).max(1);
+        let chunk_cap = self.single_wave_cap();
         let mut pos = 0usize;
         while pos < block_ids.len() {
             let end = (pos + chunk_cap).min(block_ids.len());
@@ -657,6 +666,10 @@ impl MacKvEngine {
     }
 
     pub fn checkpoint(&mut self, full_fsync: bool) -> Result<(), String> {
+        if self.pending_token.is_some() {
+            self.finish_reads()
+                .map_err(|e| format!("finish_reads before checkpoint failed: errno {e}"))?;
+        }
         if self.pending_write_token.is_some() {
             self.finish_writes()
                 .map_err(|e| format!("finish_writes before checkpoint failed: errno {e}"))?;
@@ -719,7 +732,7 @@ impl MacKvEngine {
             }
         }
 
-        let chunk_cap = ((self.planner.capacity().saturating_sub(2)) / 2).max(1);
+        let chunk_cap = self.single_wave_cap();
         let pool_ptr = self.pool_ptr() as *const u8;
 
         if n_unique <= chunk_cap {
@@ -829,7 +842,7 @@ impl MacKvEngine {
             ));
         }
 
-        let chunk_cap = ((self.planner.capacity().saturating_sub(2)) / 2).max(1);
+        let chunk_cap = self.single_wave_cap();
         let pool_ptr = self.pool_ptr() as *const u8;
         let mut total_hits = 0usize;
         let mut total_misses = 0usize;
@@ -890,7 +903,7 @@ impl MacKvEngine {
         if n_unique == 0 {
             return Err("unique_global_ids cannot be empty when qsa_count > 0".to_string());
         }
-        let chunk_cap = ((self.planner.capacity().saturating_sub(2)) / 2).max(1);
+        let chunk_cap = self.single_wave_cap();
         if n_unique > chunk_cap {
             return Err(format!(
                 "unique_global_ids len ({n_unique}) exceeds single-wave cap ({chunk_cap})"
@@ -931,7 +944,7 @@ impl MacKvEngine {
         if n_pages == 0 {
             return Ok((0, 0));
         }
-        let chunk_cap = ((self.planner.capacity().saturating_sub(2)) / 2).max(1);
+        let chunk_cap = self.single_wave_cap();
         if n_pages > chunk_cap {
             return Err(format!(
                 "global_ids len ({n_pages}) exceeds single-wave cap ({chunk_cap})"
@@ -942,6 +955,116 @@ impl MacKvEngine {
             .map_err(|e| format!("finish_reads failed with errno {e}"))?;
         out_page_slots.copy_from_slice(&slots);
         Ok((hits, misses))
+    }
+
+    /// Filter, sort-deduplicate raw QSA block IDs in Rust, resolve SSD/LRU slots in
+    /// one call, and return `(valid_count, hits, misses)` without Python NumPy churn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_and_read_qsa_raw(
+        &mut self,
+        raw_qsa_ids: &[i32],
+        layer_ssd_pages: &[u64],
+        qsa_per_page: usize,
+        out_slots: &mut [u32],
+        out_sub_idx: &mut [u32],
+        out_page_idx: &mut [u32],
+    ) -> Result<(usize, usize, usize), String> {
+        if qsa_per_page == 0 {
+            return Err("qsa_per_page must be > 0".to_string());
+        }
+        if layer_ssd_pages.is_empty() || raw_qsa_ids.is_empty() {
+            return Ok((0, 0, 0));
+        }
+        let max_qsa = layer_ssd_pages
+            .len()
+            .checked_mul(qsa_per_page)
+            .ok_or_else(|| "max_qsa overflow".to_string())?;
+        let mut uniq_qsa: Vec<u32> = Vec::with_capacity(raw_qsa_ids.len());
+        for &q in raw_qsa_ids {
+            if q >= 0 && (q as usize) < max_qsa {
+                uniq_qsa.push(q as u32);
+            }
+        }
+        if uniq_qsa.is_empty() {
+            return Ok((0, 0, 0));
+        }
+        uniq_qsa.sort_unstable();
+        uniq_qsa.dedup();
+        let valid_count = uniq_qsa.len();
+        if out_slots.len() < valid_count
+            || out_sub_idx.len() < valid_count
+            || out_page_idx.len() < valid_count
+        {
+            return Err(format!(
+                "output buffers too small for valid_count={valid_count}"
+            ));
+        }
+
+        let mut uniq_gids: Vec<u64> = Vec::with_capacity(valid_count);
+        let mut last_pid: Option<u32> = None;
+        for (i, &q) in uniq_qsa.iter().enumerate() {
+            let pid = q / qsa_per_page as u32;
+            let sub = q % qsa_per_page as u32;
+            out_page_idx[i] = pid;
+            out_sub_idx[i] = sub;
+            if last_pid != Some(pid) {
+                last_pid = Some(pid);
+                uniq_gids.push(layer_ssd_pages[pid as usize]);
+            }
+            out_slots[i] = (uniq_gids.len() - 1) as u32;
+        }
+
+        let chunk_cap = self.single_wave_cap();
+        if uniq_gids.len() > chunk_cap {
+            return Err(format!(
+                "unique pages len ({}) exceeds single-wave cap ({chunk_cap})",
+                uniq_gids.len()
+            ));
+        }
+        let (page_slots, hits, misses) = self.plan_and_submit_reads(&uniq_gids)?;
+        for s in out_slots[..valid_count].iter_mut() {
+            *s = page_slots[*s as usize];
+        }
+        self.finish_reads()
+            .map_err(|e| format!("finish_reads failed with errno {e}"))?;
+        Ok((valid_count, hits, misses))
+    }
+
+    /// Submit asynchronous NVMe prefetch reads for upcoming cold block IDs without
+    /// blocking or inflating decode hit/miss counters.
+    pub fn prefetch_blocks(&mut self, global_ids: &[u64]) -> Result<usize, String> {
+        if global_ids.is_empty() {
+            return Ok(0);
+        }
+        if self.pending_token.is_some() {
+            self.finish_reads()
+                .map_err(|e| format!("draining previous read before prefetch failed: errno {e}"))?;
+        }
+        let cap_blocks = self.store.capacity_blocks();
+        let mut valid: Vec<u64> = Vec::with_capacity(global_ids.len());
+        for &gid in global_ids {
+            if gid < cap_blocks {
+                valid.push(gid);
+            }
+        }
+        if valid.is_empty() {
+            return Ok(0);
+        }
+        let misses = self.planner.plan_prefetch(&valid);
+        if misses.is_empty() {
+            return Ok(0);
+        }
+        self.pending_reqs.clear();
+        for &(block_id, slot) in &misses {
+            self.pending_reqs.push(ReadReq {
+                block_id,
+                dst_ptr: self.slot_ptr(slot),
+                dst_offset: self.slot_offset(slot),
+            });
+        }
+        let tok = self.reader.submit_async(&self.pending_reqs, self.block_bytes);
+        self.pending_token = Some(tok);
+        Ok(misses.len())
     }
 
     pub fn stats(&self) -> MfkEngineStats {
@@ -960,6 +1083,17 @@ impl MacKvEngine {
             total_hits: self.total_hits,
             total_misses: self.total_misses,
             total_writes: self.total_writes,
+        }
+    }
+}
+
+impl Drop for MacKvEngine {
+    fn drop(&mut self) {
+        if self.pending_token.is_some() {
+            let _ = self.finish_reads();
+        }
+        if self.pending_write_token.is_some() {
+            let _ = self.finish_writes();
         }
     }
 }
@@ -1616,6 +1750,36 @@ mod tests {
         );
         assert_eq!(rc_slots, -22);
 
+        // 3. Test plan_and_read_qsa_raw (filtering, dedup, page mapping) + prefetch_blocks.
+        let src_data = vec![0x77u8; 2 * 16384];
+        eng.write_blocks_from_ptr(&[0, 1], src_data.as_ptr()).unwrap();
+        let raw_qsa = [5i32, -1, 1, 5, 99, 0, 4];
+        let layer_pages = [1u64, 0u64]; // page 0 -> blk 1, page 1 -> blk 0
+        let mut out_slots = [0u32; 8];
+        let mut out_sub = [0u32; 8];
+        let mut out_pidx = [0u32; 8];
+        let (cnt, _hits, _misses) = eng
+            .plan_and_read_qsa_raw(&raw_qsa, &layer_pages, 4, &mut out_slots, &mut out_sub, &mut out_pidx)
+            .unwrap();
+        // Valid sorted unique qsa IDs: [0, 1, 4, 5]
+        assert_eq!(cnt, 4);
+        assert_eq!(&out_pidx[..cnt], &[0, 0, 1, 1]);
+        assert_eq!(&out_sub[..cnt], &[0, 1, 0, 1]);
+        assert_eq!(out_slots[0], out_slots[1]);
+        assert_eq!(out_slots[2], out_slots[3]);
+
+        // Test prefetch_blocks loads cold block into pool cleanly so subsequent read is 100% hit.
+        let mut eng_pf = MacKvEngine::open(dir.join("pf.mflashkv"), 16384, 16, max_bytes).unwrap();
+        let pf_ids = eng_pf.alloc_blocks(4).unwrap();
+        let pf_buf = vec![0x33u8; 4 * 16384];
+        eng_pf.write_blocks_from_ptr(&pf_ids, pf_buf.as_ptr()).unwrap();
+        let submitted = eng_pf.prefetch_blocks(&pf_ids).unwrap();
+        assert_eq!(submitted, 4);
+        let mut pf_slots = [0u32; 4];
+        let (pf_hits, pf_misses) = eng_pf.plan_and_read_page_slots(&pf_ids, &mut pf_slots).unwrap();
+        assert_eq!((pf_hits, pf_misses), (4, 0));
+
+        drop(eng_pf);
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }

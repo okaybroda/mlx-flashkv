@@ -330,6 +330,43 @@ Validated on the official **`mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp`** checkpoin
   1. **Wire Metal working set (`mx.set_wired_limit`):** Calling `mx.set_wired_limit(min(16.0–16.5 GiB, mx.device_info()["max_recommended_working_set_size"]))` prevents macOS's RAM compressor from compressing and CPU-decompressing MLX's `13.52 GiB` model weights mid-prefill (`vm_stat` showed `2.29 GiB / 7s` decompression thrashing without it). Wiring dropped swap from `12.76 → 6.10 GiB` and lifted `32K` prefill from `150.5 → 275.8 tok/s` (`bf16`) and `326.2 → 377.2 tok/s` (`int8`).
   2. **Hot-pool sizing with wired Metal:** Without raising the Metal wired cap (`wired_limit=0`), `hot_pool_mib=512` pushed intact `oQ2.5e-mtp` (`13.519 GiB` base) into compressor/swap thrashing while `hot_pool_mib=128` ran cleanly at `15.24–15.99 GiB`. With **`mx.set_wired_limit(16.50 GiB)`** (safely under macOS's `17.76 GiB` `max_recommended_working_set_size`), even `hot_pool_mib=512` on the intact `13.519 GiB` VLM held a completely flat **`15.700 GiB`** peak from `60K` through `100K` tokens at **`98.6%` decode hit rate**.
 
+---
+
+## Round 9 — GPU Saturation Pipeline, Cross-Layer Prefetch & Native Qwen4 MTP (Intact VLM, `oQ2.5e-mtp`)
+
+Measured GPU `Device Utilization %` via 50 ms `ioreg -r -d 1 -c IOAccelerator` sampling on an Apple M4 Pro (24 GiB unified memory, `mx.set_wired_limit=16.50 GiB`, intact `13.519 GiB` VLM, `int8_fast`, `max_new_tokens=32`) after adding:
+1. **Single-Call Rust Raw QSA Planner (`plan_and_read_qsa_raw`) + 2-Deep Gather Ring** (zero Python `np.unique`/`set` overhead in single-wave decode; zero mid-pass `mx.eval()` barriers in GPU-direct decode).
+2. **External PLE 65K Row Cache (`ple_cache_rows=65536`) + Cross-Layer Async SSD Prefetch (`async_prefetch=True`, `prefetch_blocks`)** predicting next QSA layer reads under SSD spill.
+3. **Native Qwen4 MTP Speculative Decoding (`load_qwen4_mtp_drafter`, `generate_qwen4_mtp_ssd`, `draft_block_size=4`) + Batched `L=2..8` Sparse Verification (`attend_sparse_qsa_verify`)**.
+
+### 1. Pipeline Ablation (`hot_pool_mib=128`, Single-Token Decode)
+
+| Context (`pool`) | Configuration | Prefill Speed | Steady Decode | GPU Util (Mean / P95 / Max) | Peak MLX Mem | SSD Hits / Misses / Evict |
+|---|---|---:|---:|---:|---:|---:|
+| `8,192` (`128M`, GPU-direct) | Raw planner + 2-deep (`ple_cache_rows=0`) | `506.6 tok/s` | `30.94 tok/s` | `79.4%` / `96.3%` / `97%` | `15.101 GiB` | `43,485` / `0` / `0` |
+| `8,192` (`128M`, GPU-direct) | + `ple_cache_rows=65536` (warming) | `526.7 tok/s` | `32.23 tok/s` | `84.5%` / `94.9%` / `96%` | `15.853 GiB` | `43,485` / `0` / `0` |
+| `8,192` (`128M`, GPU-direct) | + `ple_cache_rows=65536` (warmed) | **`546.9 tok/s`** | **`41.41 tok/s`** | **`92.6%` / `96.1%` / `97%`** | `15.853 GiB` | `43,485` / `0` / `0` |
+| `32,768` (`128M`, SSD spill) | Raw planner + 2-deep (`ple_cache_rows=0`) | `445.2 tok/s` | `21.00 tok/s` | `62.0%` / `78.6%` / `89%` | `15.976 GiB` | `206,913` / `537,284` / `549,582` |
+| `32,768` (`128M`, SSD spill) | + `ple_cache_rows=65536` | `446.2 tok/s` | `21.50 tok/s` | `66.2%` / `81.2%` / `92%` | `15.976 GiB` | `206,913` / `537,284` / `549,582` |
+| `32,768` (`128M`, SSD spill) | + `async_prefetch=True` | **`452.5 tok/s`** | **`24.31 tok/s`** | `64.1%` / `78.5%` / **`93%`** | `15.976 GiB` | `206,913` / `537,284` / `549,582` |
+
+### 2. Single-Token vs. Batched `L=4` MTP (`ple_cache_rows=65536, async_prefetch=True`)
+
+| Scenario (`pool`) | Mode | Exact Token Match | Prefill / Decode (Steady) | GPU Util (Mean / P95 / Max) | Peak MLX Mem | MTP Stats |
+|---|---|---|---:|---:|---:|---|
+| `8,192` (`128M`, GPU-direct) | Single-token | `True` (ref) | `521.1` / **`33.33 tok/s`** | **`81.7%`** / `96.0%` / `96%` | `15.101 GiB` | `—` |
+| `8,192` (`128M`, GPU-direct) | MTP (`draft_block_size=4`) | **`True`** (`32/32`) | `538.8` / `16.2 tok/s` | `42.9%` / `94.6%` / **`99%`** | `16.330 GiB` | `14` rounds, `72.0%` accept (`2.214` tok/round) |
+| `32,768` (`128M`, SSD spill) | Single-token | `True` (ref) | **`466.4` / `24.73 tok/s`** | `56.4%` / `71.0%` / `71%` | `15.976 GiB` | `—` |
+| `32,768` (`128M`, SSD spill) | MTP (`draft_block_size=4`) | **`True`** (`32/32`) | `452.1` / `16.9 tok/s` | **`58.6%`** / `75.6%` / **`85%`** | `16.453 GiB` | `22` rounds, `45.5%` accept (`1.409` tok/round) |
+| **`32,768` (`512M`, GPU-direct)** | **Single-token** | `True` (ref) | **`516.5` / `41.43 tok/s`** | **`93.3%` / `95.0%` / `95%`** | **`16.351 GiB`** | `—` (`646,970` hits / `0` misses) |
+| `32,768` (`512M`, GPU-direct) | MTP (`draft_block_size=4`) | **`True`** (`32/32`) | `494.9` / `29.1 tok/s` | `88.0%` / **`96.3%` / `97%`** | `16.828 GiB` | `21` rounds, `52.4%` accept (`1.476` tok/round) |
+
+- **Takeaways:**
+  1. **GPU saturation at `32K` (`512 MiB` pool, `16.35 GiB` peak):** Eliminating per-layer `mx.eval()` barriers in GPU-direct decode plus caching `65,536` hot PLE rows sustained **`93.3%` mean GPU utilization (`95%` P95/max)** at **`41.43 tok/s`** over `32,768` tokens — **`2.5×`** faster than Round 8's `32K` decode (`16.45–19.8 tok/s`).
+  2. **SSD-spill decode speedup (`128 MiB` pool, `~550K` evictions):** Under heavy SSD paging at `32,768` tokens, `plan_and_read_qsa_raw` + `ple_cache_rows=65536` + `async_prefetch=True` lifted steady decode to **`24.73 tok/s`** (`15.976 GiB` peak).
+  3. **MTP vs. sparse 3B-active MoE trade-off:** Batched `attend_sparse_qsa_verify` verified all `32/32` greedy tokens identically across `8K`, `32K` SSD-spill, and `32K` GPU-direct, reaching up to `97%–99%` peak GPU utilization. However, on sparse MoE checkpoints (`35B-A3B`), verifying `L=4` draft tokens activates up to `4×` more unique experts per round (~`53 ms/round` vs `24 ms/token`), so prose prompts with `45.5%–72.0%` acceptance (`1.41–2.21` tok/round) run faster with single-token GPU-direct decode (`41.43 tok/s` vs `29.1 tok/s`), making MTP best reserved for high-acceptance structured generation.
+
+
 
 
 

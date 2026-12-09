@@ -92,6 +92,26 @@ int32_t mfk_engine_plan_and_read_page_slots(
     uint32_t* out_hits,
     uint32_t* out_misses);
 
+int32_t mfk_engine_plan_and_read_qsa_raw(
+    void* engine,
+    const int32_t* raw_qsa_ids,
+    uint32_t raw_count,
+    const uint64_t* layer_ssd_pages,
+    uint32_t ssd_page_count,
+    uint32_t qsa_per_page,
+    uint32_t* out_slots,
+    uint32_t* out_sub_idx,
+    uint32_t* out_page_idx,
+    uint32_t* out_valid_count,
+    uint32_t* out_hits,
+    uint32_t* out_misses);
+
+int32_t mfk_engine_prefetch_blocks(
+    void* engine,
+    const uint64_t* global_ids,
+    uint32_t count,
+    uint32_t* out_submitted);
+
 int32_t mfk_engine_submit_writes(
     void* engine,
     const uint64_t* block_ids,

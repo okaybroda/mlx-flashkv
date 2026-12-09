@@ -728,6 +728,296 @@ def test_int8_ssd_quantization() -> None:
     print("[PASS] test_int8_ssd_quantization (all 16 residues, GPU-direct & LRU, trim + persistence)")
 
 
+def test_raw_planner_ring_state_and_async_prefetch() -> None:
+    rng = np.random.default_rng(123)
+    # (a) + (b) + (d): 2-deep gather ring (cache_slots=256), state property,
+    # trim() draining across SSD pages, and plan_and_read_qsa_raw bit-for-bit bf16 parity
+    if os.path.exists(STORE_PATH):
+        os.remove(STORE_PATH)
+    engine = open_mlx_zero_copy_engine(
+        STORE_PATH,
+        block_bytes=BLOCK_BYTES,
+        cache_slots=256,
+        max_disk_bytes=128 * 1024 * 1024,
+        num_kv_heads=NUM_KV_HEADS,
+        head_dim=HEAD_DIM,
+        quant_bits=16,
+    )
+    try:
+        ref = QSAKVCache()
+        ssd = MFlashSsdQsaCache(
+            engine=engine,
+            layer_idx=0,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=16,
+            warm_writes=True,
+            gpu_direct_hit=False,
+        )
+        # Keep non-empty tail initially to verify .state property
+        k0, v0 = make_kv(rng, 13)
+        ref.update_and_fetch(k0, v0)
+        ssd.append_kv(k0, v0)
+        st = ssd.state
+        assert len(st) >= 2 and all(isinstance(x, mx.array) for x in st)
+
+        # Append enough pages to test multi-page SSD + tail
+        k1, v1 = make_kv(rng, 400)  # total 413 tokens -> 51 SSD pages + 5 tail tokens
+        rk, rv = ref.update_and_fetch(k1, v1)
+        ssd.append_kv(k1, v1)
+
+        # Trigger two consecutive sparse decodes so 2-deep ring buffers hold unevaluated gathers,
+        # and verify plan_and_read_qsa_raw filters negative/OOB/duplicate IDs bit-for-bit.
+        n_ssd_qsa = ssd._ssd_page_count * ssd.qsa_per_page
+        raw_picks_a = mx.array([[[-1, 5, 2, 2, n_ssd_qsa + 100, 17, 102, n_ssd_qsa]]], dtype=mx.int32)
+        raw_picks_b = mx.array([[[0, 99, 103, 4, -7, 17, 102, 5]]], dtype=mx.int32)
+        sk_a, sv_a = ssd.fetch_sparse_qsa_decode(raw_picks_a)
+        sk_b, sv_b = ssd.fetch_sparse_qsa_decode(raw_picks_b)
+        mx.eval(sk_a, sv_a, sk_b, sv_b)
+
+        def _expected_sparse_idx(picks_np: np.ndarray, total_len: int, ssd_qsa: int) -> list[int]:
+            valid_ssd = np.unique(picks_np[(picks_np >= 0) & (picks_np < ssd_qsa)])
+            toks: list[int] = []
+            for qb in valid_ssd.tolist():
+                toks.extend(range(qb * QSA_BLOCK_TOKENS, qb * QSA_BLOCK_TOKENS + QSA_BLOCK_TOKENS))
+            tail_len = total_len % ssd.tokens_per_page
+            tail_start = (ssd_qsa // ssd.qsa_per_page) * ssd.tokens_per_page
+            n_tc = tail_len // QSA_BLOCK_TOKENS
+            for tq in range(n_tc):
+                if np.any(picks_np == (ssd_qsa + tq)):
+                    s = tail_start + tq * QSA_BLOCK_TOKENS
+                    toks.extend(range(s, s + QSA_BLOCK_TOKENS))
+            rem = total_len % QSA_BLOCK_TOKENS
+            if rem > 0:
+                toks.extend(range(total_len - rem, total_len))
+            return toks
+
+        idx_a = mx.array(_expected_sparse_idx(np.array(raw_picks_a[0, 0]), ref.offset, n_ssd_qsa), dtype=mx.int32)
+        idx_b = mx.array(_expected_sparse_idx(np.array(raw_picks_b[0, 0]), ref.offset, n_ssd_qsa), dtype=mx.int32)
+        assert_kv_equal(rk[:, :, idx_a, :], rv[:, :, idx_a, :], sk_a, sv_a, "raw_planner_a")
+        assert_kv_equal(rk[:, :, idx_b, :], rv[:, :, idx_b, :], sk_b, sv_b, "raw_planner_b")
+
+        # Populate ring again, then immediately trim() across SSD pages without explicit eval
+        sk_c, sv_c = ssd.fetch_sparse_qsa_decode(raw_picks_a)
+        _ = (sk_c, sv_c)
+        ssd.trim(45)
+        ref.trim(45)
+        assert ssd.offset == ref.offset
+        ok, ov = ssd.fetch_all()
+        rk_t, rv_t = rk[:, :, : ref.offset, :], rv[:, :, : ref.offset, :]
+        assert_kv_equal(rk_t, rv_t, ok, ov, "trim_drains_2deep_ring")
+    finally:
+        engine.close()
+
+    # (c) async_prefetch=True with cache_slots=256 + cyclic _next_qsa_cache under forced evictions
+    for qbits in (16, 8):
+        if os.path.exists(STORE_PATH):
+            os.remove(STORE_PATH)
+        engine = open_mlx_zero_copy_engine(
+            STORE_PATH,
+            block_bytes=BLOCK_BYTES,
+            cache_slots=256,
+            max_disk_bytes=128 * 1024 * 1024,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=qbits,
+        )
+        try:
+            ssd0 = MFlashSsdQsaCache(
+                engine=engine,
+                layer_idx=0,
+                num_kv_heads=NUM_KV_HEADS,
+                head_dim=HEAD_DIM,
+                quant_bits=qbits,
+                warm_writes=True,
+                gpu_direct_hit=True,
+                async_prefetch=True,
+            )
+            ssd1 = MFlashSsdQsaCache(
+                engine=engine,
+                layer_idx=1,
+                num_kv_heads=NUM_KV_HEADS,
+                head_dim=HEAD_DIM,
+                quant_bits=qbits,
+                warm_writes=True,
+                gpu_direct_hit=True,
+                async_prefetch=True,
+            )
+            ssd0._next_qsa_cache = ssd1
+            ssd1._next_qsa_cache = ssd0
+            ref0, ref1 = QSAKVCache(), QSAKVCache()
+
+            # > 256 total pages across 2 layers forces LRU evictions
+            n_toks = 160 * ssd0.tokens_per_page + 5
+            k0, v0 = make_kv(rng, n_toks)
+            k1, v1 = make_kv(rng, n_toks)
+            rk0, rv0 = ref0.update_and_fetch(k0, v0)
+            rk1, rv1 = ref1.update_and_fetch(k1, v1)
+            ssd0.append_kv(k0, v0)
+            ssd1.append_kv(k1, v1)
+            assert engine.eviction_count() > 0, f"expected evictions for qbits={qbits}"
+
+            n_qsa = ssd0._ssd_page_count * ssd0.qsa_per_page
+            picks = np.sort(rng.choice(n_qsa, size=16, replace=False)).astype(np.int32)
+            sel = mx.array(picks[None, None, :], dtype=mx.int32)
+            for _step in range(3):
+                for ssd_cur, rk_cur, rv_cur in ((ssd0, rk0, rv0), (ssd1, rk1, rv1)):
+                    sk, sv = ssd_cur.fetch_sparse_qsa_decode(sel)
+                    mx.eval(sk, sv)
+                    toks: list[int] = []
+                    for qb in picks.tolist():
+                        toks.extend(range(qb * QSA_BLOCK_TOKENS, (qb + 1) * QSA_BLOCK_TOKENS))
+                    rem = n_toks % QSA_BLOCK_TOKENS
+                    if rem > 0:
+                        toks.extend(range(n_toks - rem, n_toks))
+                    idx_mx = mx.array(toks, dtype=mx.int32)
+                    ek, ev = rk_cur[:, :, idx_mx, :], rv_cur[:, :, idx_mx, :]
+                    if qbits == 16:
+                        assert_kv_equal(ek, ev, sk, sv, f"async_prefetch bf16 layer={ssd_cur.layer_idx}")
+                    else:
+                        k_err = float(mx.max(mx.abs(ek.astype(mx.float32) - sk.astype(mx.float32))).item())
+                        v_err = float(mx.max(mx.abs(ev.astype(mx.float32) - sv.astype(mx.float32))).item())
+                        assert k_err < 0.06 and v_err < 0.06, f"int8 prefetch err k={k_err} v={v_err}"
+        finally:
+            engine.close()
+    print("[PASS] test_raw_planner_ring_state_and_async_prefetch (2-deep ring, state, trim, async prefetch)")
+
+
+def test_batched_sparse_verify_parity() -> None:
+    rng = np.random.default_rng(777)
+    scale = HEAD_DIM**-0.5
+    L = 4
+    K = 16
+
+    for qbits in (16, 8):
+        for gpu_direct in (True, False):
+            # Force evictions when gpu_direct=False by filling a 256-slot engine with filler layers
+            slots = 512 if gpu_direct else 256
+            prefix_len = (31 * (16 if qbits == 8 else 8)) + (14 if qbits == 8 else 6)
+            k_pre, v_pre = make_kv(rng, prefix_len)
+            k_new, v_new = make_kv(rng, L)
+            q = mx.array(rng.normal(0.0, 0.5, size=(1, 16, L, HEAD_DIM)).astype(np.float32)).astype(
+                mx.bfloat16
+            )
+
+            # Build per-token causal top-K block selections across page boundary crossing inside L=4
+            sel_rows: list[np.ndarray] = []
+            for t in range(L):
+                n_comp_t = (prefix_len + t + 1) // QSA_BLOCK_TOKENS
+                picks = np.sort(rng.choice(n_comp_t, size=K, replace=False)).astype(np.int32)
+                sel_rows.append(picks)
+            sel_mx = mx.array(np.stack(sel_rows, axis=0)[None, ...], dtype=mx.int32)  # (1, L, K)
+
+            # Reference: sequential step-by-step single-token fetch_sparse_qsa_decode
+            ref_path = STORE_PATH + ".ref"
+            for p in (STORE_PATH, ref_path):
+                if os.path.exists(p):
+                    os.remove(p)
+
+            eng_ref = open_mlx_zero_copy_engine(
+                ref_path,
+                block_bytes=BLOCK_BYTES,
+                cache_slots=slots,
+                max_disk_bytes=128 * 1024 * 1024,
+                num_kv_heads=NUM_KV_HEADS,
+                head_dim=HEAD_DIM,
+                quant_bits=qbits,
+            )
+            eng_bat = open_mlx_zero_copy_engine(
+                STORE_PATH,
+                block_bytes=BLOCK_BYTES,
+                cache_slots=slots,
+                max_disk_bytes=128 * 1024 * 1024,
+                num_kv_heads=NUM_KV_HEADS,
+                head_dim=HEAD_DIM,
+                quant_bits=qbits,
+            )
+            try:
+                ssd_ref = MFlashSsdQsaCache(
+                    engine=eng_ref,
+                    layer_idx=0,
+                    num_kv_heads=NUM_KV_HEADS,
+                    head_dim=HEAD_DIM,
+                    quant_bits=qbits,
+                    warm_writes=True,
+                    gpu_direct_hit=gpu_direct,
+                )
+                ssd_bat = MFlashSsdQsaCache(
+                    engine=eng_bat,
+                    layer_idx=0,
+                    num_kv_heads=NUM_KV_HEADS,
+                    head_dim=HEAD_DIM,
+                    quant_bits=qbits,
+                    warm_writes=True,
+                    gpu_direct_hit=gpu_direct,
+                    async_prefetch=not gpu_direct,
+                )
+                ssd_ref.append_kv(k_pre, v_pre)
+                ssd_bat.append_kv(k_pre, v_pre)
+
+                if not gpu_direct:
+                    # Allocate 260 extra blocks to guarantee eviction_count() > 0 (Path B)
+                    fill_n = 260 * ssd_bat.tokens_per_page
+                    kf, vf = make_kv(rng, fill_n)
+                    fill_ref = MFlashSsdQsaCache(
+                        engine=eng_ref,
+                        layer_idx=1,
+                        num_kv_heads=NUM_KV_HEADS,
+                        head_dim=HEAD_DIM,
+                        quant_bits=qbits,
+                    )
+                    fill_bat = MFlashSsdQsaCache(
+                        engine=eng_bat,
+                        layer_idx=1,
+                        num_kv_heads=NUM_KV_HEADS,
+                        head_dim=HEAD_DIM,
+                        quant_bits=qbits,
+                    )
+                    ssd_bat._next_qsa_cache = fill_bat
+                    fill_bat._next_qsa_cache = ssd_bat
+                    fill_ref.append_kv(kf, vf)
+                    fill_bat.append_kv(kf, vf)
+                    assert eng_bat.eviction_count() > 0
+
+                # Sequential single-token reference
+                ref_outs: list[mx.array] = []
+                for t in range(L):
+                    ssd_ref.append_kv(k_new[:, :, t : t + 1, :], v_new[:, :, t : t + 1, :])
+                    sk_t, sv_t = ssd_ref.fetch_sparse_qsa_decode(sel_mx[:, t : t + 1, :])
+                    ref_outs.append(
+                        mx.fast.scaled_dot_product_attention(
+                            q[:, :, t : t + 1, :], sk_t, sv_t, scale=scale, mask=None
+                        )
+                    )
+                out_ref = mx.concatenate(ref_outs, axis=2)
+
+                # Batched L=4 sparse verify
+                past_offset = ssd_bat.offset
+                prev_tk, prev_tv = ssd_bat.tail_k, ssd_bat.tail_v
+                ssd_bat.append_kv(k_new, v_new)
+                out_bat = ssd_bat.attend_sparse_qsa_verify(
+                    q, sel_mx, past_offset, prev_tk, prev_tv, k_new, v_new, scale
+                )
+                mx.eval(out_ref, out_bat)
+
+                if qbits == 16:
+                    assert np.array_equal(
+                        np.array(out_ref.view(mx.uint16), copy=False),
+                        np.array(out_bat.view(mx.uint16), copy=False),
+                    ), f"bf16 batched verify mismatch (gd={gpu_direct})"
+                else:
+                    diff = float(
+                        mx.max(mx.abs(out_ref.astype(mx.float32) - out_bat.astype(mx.float32))).item()
+                    )
+                    assert diff < 1e-3, f"int8 batched verify diff={diff} (gd={gpu_direct})"
+            finally:
+                eng_ref.close()
+                eng_bat.close()
+                if os.path.exists(ref_path):
+                    os.remove(ref_path)
+    print("[PASS] test_batched_sparse_verify_parity (L=4 page-crossing, bf16 bit-exact & int8, gd True/False)")
+
+
 if __name__ == "__main__":
     try:
         for zc in [False, True]:
@@ -742,6 +1032,8 @@ if __name__ == "__main__":
         test_sparse_prefill_multiwave_and_int8()
         test_gpu_direct_hit_and_fallback()
         test_int8_ssd_quantization()
+        test_raw_planner_ring_state_and_async_prefetch()
+        test_batched_sparse_verify_parity()
         print("ALL QWEN4 SSD UNIT TESTS PASSED")
     finally:
         if os.path.exists(STORE_PATH):

@@ -15,10 +15,12 @@ A Mac-native split-phase NVMe SSD KV-cache offloading engine for **Apple Silicon
 3. **Configurable Quantization & Fast-Path Dispatch (`MFlashSsdConfig`)**:
    - **`quant_bits=16` (`MFlashSsdConfig.exact`)**: Bit-exact `bfloat16` SSD pages matching native `QSAKVCache`.
    - **`quant_bits=8` (`MFlashSsdConfig.int8_fast`)**: Per-token symmetric `int8` SSD pages + Metal dequant-gather kernels, halving SSD usage and doubling hot-pool capacity.
-   - **`gpu_direct_hit=True`**: Skips CPU/Rust FFI sync on the GPU when `eviction_count() == 0`, falling back cleanly to LRU once evictions begin.
+   - **`gpu_direct_hit=True`**: Skips CPU/Rust FFI sync on the GPU when `eviction_count() == 0` (zero per-layer `mx.eval()` barriers), falling back cleanly to a single-call Rust raw QSA planner (`plan_and_read_qsa_raw`) + 2-deep gather ring once evictions begin.
+   - **`async_prefetch=True`**: Overlaps next-layer SSD block prefetch (`prefetch_blocks`) asynchronously with current-layer Metal gather and DeltaNet execution under SSD spill.
+   - **`ple_cache_rows=65536`**: Caches hot mmap'd Qwen4 Per-Layer Embedding (PLE) rows in RAM across prefill and decode.
    - **`sparse_prefill=True`**: Multi-wave sparse prefill compaction fetching only QSA-selected prior blocks on SSD rather than full prefix history.
-4. **Cross-Turn SSD Persistence (`src/kv_store.rs`)**:
-   - `engine.checkpoint()` persists the SSD block allocator and file header, while `MFlashSsdQsaCache.export_metadata()` / `restore_metadata()` persist the Python QSA cache state (page lists, un-flushed tail, scales, and indexer keys) across turns without re-prefilling history.
+4. **Native Qwen4 MTP & Cross-Turn Persistence (`generate_qwen4_mtp_ssd`, `src/kv_store.rs`)**:
+   - `load_qwen4_mtp_drafter()` and `generate_qwen4_mtp_ssd()` run batched `L=2..8` sparse verification (`attend_sparse_qsa_verify`) directly over `MFlashSsdQsaCache`. `engine.checkpoint()` persists the SSD block allocator and file header, while `MFlashSsdQsaCache.export_metadata()` / `restore_metadata()` persist QSA cache state across turns without re-prefilling history.
 
 ## Building & Testing
 
@@ -75,8 +77,12 @@ cfg = MFlashSsdConfig.int8_fast("/tmp/qwen4_kv.mflashkv", hot_pool_mib=512)
 
 engine, caches = create_qwen4_ssd_session(lm, cfg)
 try:
-    # Pass `caches` directly to `lm(tokens, cache=caches)`
+    # Single-token decode: pass `caches` directly to `lm(tokens, cache=caches)`
     ...
+    # Optional native Qwen4 MTP speculative decode over the same SSD caches:
+    # from mlx_qwen4_ssd import generate_qwen4_mtp_ssd, load_qwen4_mtp_drafter
+    # draft_model = load_qwen4_mtp_drafter(model_view)
+    # tokens, stats = generate_qwen4_mtp_ssd(lm, draft_model, caches, prompt_ids, max_new_tokens=64)
 finally:
     engine.close()
 ```
@@ -89,7 +95,9 @@ finally:
 | `warm_writes` | `True` | Populate hot LRU pool directly when flushing new pages to SSD |
 | `gpu_direct_hit` | `False` | Bypass CPU/Rust FFI sync via direct GPU page-to-slot table while `eviction_count == 0` |
 | `sparse_prefill` | `True` | Compact prior SSD KV blocks during chunked prefill (`< 90%` selected blocks) |
-| `hot_pool_mib` | `128` | Size of zero-copy Metal hot pool in MiB (`128 MiB` for intact `oQ2.5e-mtp` VLM on 24 GiB Macs; `512 MiB+` on 32 GiB+) |
+| `async_prefetch` | `False` | Asynchronously prefetch predicted next-layer QSA pages during decode under SSD spill |
+| `ple_cache_rows` | `65536` | In-RAM LRU row cache size for mmap'd external PLE shards (`0` disables caching) |
+| `hot_pool_mib` | `128` | Size of zero-copy Metal hot pool in MiB (`128 MiB` for SSD spill on 24 GiB Macs; `512 MiB` keeps `32K` `int8` GPU-direct at `0` evictions under `16.5 GiB` wired limit) |
 | `max_disk_bytes` | `8 GiB` | Maximum size cap for `.mflashkv` backing store |
 
 ## Headline Benchmarks (Qwen4-35B-A3B on 24 GiB M4 Pro)
@@ -97,8 +105,9 @@ finally:
 | Benchmark | Model / Config | Context | Prefill / Steady Decode | QSA Cache RAM vs Full-RAM | Peak MLX Mem | Accuracy / Recall |
 |---|---|---:|---:|---|---|---|
 | Exact `bf16` + GPU-Direct | `oQ2.5e-mtp` (`128M`, `quant_bits=16, gpu_direct_hit=True`) | `4,096` | `505.7` / **`42.1 tok/s` (`112.3%` RAM)** | `12.89 MiB` vs `97.75 MiB` | `15.84 GiB` | `32/32` exact greedy tokens (`diff=0.00000`) |
-| Compact `int8` + GPU-Direct | `oQ2.5e-mtp` (`128M`, `quant_bits=8, gpu_direct_hit=True`) | `8,192` | `504.4` / **`43.0 tok/s` (`115.3%` RAM)** | `26.33 MiB` vs `190.41 MiB` (`7.2×`) | `15.86 GiB` | `needle_ok=True` (`"copper-falcon-492"`, `"418 Hz"`) |
-| **32K Chat-Templated Needle** | `oQ2.5e-mtp` intact VLM (`128M`, `int8_fast`, wired `16.0G`) | **`32,747`** | **`377.2` / `19.8 tok/s`** (`91.5%` hit) | **`103.97 MiB` vs `741.47 MiB`** (`7.1×`) | **`15.99 GiB`** | **`needle_ok=True`**, 32/32 tokens identical to `bf16` |
+| Compact `int8` + GPU-Direct | `oQ2.5e-mtp` (`128M`, `quant_bits=8, gpu_direct_hit=True`) | `8,192` | `504.4–546.9` / **`41.41–43.0 tok/s`** (`92.6%` mean GPU) | `26.33 MiB` vs `190.41 MiB` (`7.2×`) | `15.85 GiB` | `needle_ok=True` (`"copper-falcon-492"`, `"418 Hz"`) |
+| **32K SSD Spill (`128M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast, async_prefetch=True`) | **`32,768`** | `452.5–466.4` / **`24.31–24.73 tok/s`** (`64%` mean / `93%` max GPU) | `537K` misses / `550K` evictions (`320 MiB` SSD) | **`15.98 GiB`** | `32/32` exact greedy match (`needle_ok=True` in Round 8) |
+| **32K GPU-Direct (`512M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, wired `16.5G`) | **`32,768`** | **`516.5` / `41.43 tok/s` (`93.3%` mean GPU)** | `0` misses (`646,970` hits, `320 MiB` in `512M` pool) | **`16.35 GiB`** | `32/32` exact greedy match; `29.1 tok/s` (`88.0%` GPU) w/ MTP |
 | **100K Chat-Templated Needle** | `oQ2.5e-mtp` intact VLM (`512M`, `int8_fast`, wired `16.5G`) | **`99,999`** | `327.1–442.3` (`<=60K`) / **`17.7 tok/s`** (`98.6%` hit) | **`316.91 MiB` vs `2,262.09 MiB`** (**`1.90 GiB` saved**) | **`15.70 GiB`** *(flat 60K→100K)* | **`needle_ok=True`** *(exact sentence recalled)* |
 | **140K+ Context Push** | 2-bit Qwen4 (`512M` pool, `int8_fast`, sparse prefill) | **`140,071`** | `128.6–458.6 tok/s` prefill / `23.8 tok/s` (`100K`) | **`443.6 MiB` vs `~3,168 MiB`** | **`15.76 GiB`** *(flat 50K→140K)* | 100% sparse compacted prefill beyond `60K` |
 

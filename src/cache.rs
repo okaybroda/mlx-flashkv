@@ -137,7 +137,8 @@ impl LruCachePlanner {
         let mut cur = self.nodes[self.tail].prev;
         while cur != self.head {
             if !self.nodes[cur].writeback_pinned
-                && self.nodes[cur].pinned_epoch < protected_min_epoch
+                && (self.nodes[cur].block_id.is_none()
+                    || self.nodes[cur].pinned_epoch < protected_min_epoch)
             {
                 self.unlink(cur);
                 if let Some(old_blk) = self.nodes[cur].block_id.take() {
@@ -155,11 +156,15 @@ impl LruCachePlanner {
     /// - Deduplicates repeated block IDs in `selected_blocks`.
     /// - Promotes hits to MRU.
     /// - Claims cold LRU slots for misses while protecting slots touched in
-    ///   the current or previous 1 epoch (2-layer lookahead window safety).
+    ///   the active lookahead epochs (2 previous epochs for pools >= 16 slots).
     pub fn plan_layer(&mut self, selected_blocks: &[u64]) -> Result<PlanResult, &'static str> {
         self.epoch += 1;
         let cur_epoch = self.epoch;
-        let protected_min_epoch = cur_epoch.saturating_sub(1);
+        let protected_min_epoch = if self.capacity >= 256 {
+            cur_epoch.saturating_sub(2)
+        } else {
+            cur_epoch.saturating_sub(1)
+        };
 
         let mut ops = Vec::with_capacity(selected_blocks.len());
         let mut misses = Vec::new();
@@ -201,5 +206,37 @@ impl LruCachePlanner {
             hits,
             total_unique,
         })
+    }
+
+    /// Opportunistically claim cold LRU slots for uncached predicted blocks
+    /// without advancing the active lookahead epoch or exceeding `capacity / 4`.
+    pub fn plan_prefetch(&mut self, candidate_blocks: &[u64]) -> Vec<(u64, u32)> {
+        if candidate_blocks.is_empty() {
+            return Vec::new();
+        }
+        let protected_min_epoch = if self.capacity >= 256 {
+            self.epoch.saturating_sub(1)
+        } else {
+            self.epoch
+        };
+        let max_fetch = (self.capacity / 4).max(1);
+        let mut misses = Vec::new();
+        for &blk in candidate_blocks {
+            if misses.len() >= max_fetch {
+                break;
+            }
+            if self.map.contains_key(&blk) {
+                continue;
+            }
+            let Some(idx) = self.claim_lru_slot(protected_min_epoch) else {
+                break;
+            };
+            self.nodes[idx].block_id = Some(blk);
+            self.nodes[idx].pinned_epoch = self.epoch;
+            self.push_mru(idx);
+            self.map.insert(blk, idx);
+            misses.push((blk, idx as u32));
+        }
+        misses
     }
 }

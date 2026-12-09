@@ -48,7 +48,7 @@ def prepare_qwen4_external_ple_view(
     source_path: str | Path,
     target_path: str | Path,
     *,
-    cache_rows: int = 0,
+    cache_rows: int = 65536,
     overwrite: bool = False,
 ) -> Path:
     """Create a zero-duplication hard-linked model view with mmap'd external PLE storage.
@@ -210,6 +210,28 @@ def prepare_qwen4_external_ple_view(
 
     (dst / "config.json").write_text(json.dumps(out_cfg, indent=2) + "\n")
     return dst
+
+
+def set_qwen4_ple_cache_rows(language_model: Any, cache_rows: int = 65536) -> int:
+    """Configure in-RAM LRU row cache size across mmap'd Qwen4 PLE embeddings."""
+    from mlx_vlm.models.qwen4_exp import ple_storage as _ple
+
+    if cache_rows < 0:
+        raise ValueError(f"cache_rows must be >= 0, got {cache_rows}")
+    updated = 0
+    seen: set[int] = set()
+    for _name, mod in language_model.named_modules():
+        for obj in (mod, getattr(mod, "ngram_embedding", None)):
+            if isinstance(obj, _ple.QuantizedMMapNGramEmbedding) and id(obj) not in seen:
+                seen.add(id(obj))
+                obj.cache_rows = int(cache_rows)
+                if cache_rows == 0:
+                    obj._cache.clear()
+                else:
+                    while len(obj._cache) > obj.cache_rows:
+                        obj._cache.popitem(last=False)
+                updated += 1
+    return updated
 
 
 QSA_BLOCK_TOKENS = 4  # Qwen4 indexer_compress_ratio = 4 tokens
@@ -514,6 +536,8 @@ class MFlashSsdConfig:
     warm_writes: bool = True
     gpu_direct_hit: bool = False
     sparse_prefill: bool = True
+    async_prefetch: bool = False
+    ple_cache_rows: int = 65536
     hot_pool_mib: int = 128
     cache_slots: Optional[int] = None
     block_bytes: int = 16384
@@ -526,6 +550,8 @@ class MFlashSsdConfig:
             raise ValueError(f"quant_bits must be 8 or 16, got {self.quant_bits}")
         if self.gpu_direct_hit and not self.warm_writes:
             raise ValueError("gpu_direct_hit=True requires warm_writes=True")
+        if self.ple_cache_rows < 0:
+            raise ValueError(f"ple_cache_rows must be >= 0, got {self.ple_cache_rows}")
         if self.block_bytes <= 0 or (self.block_bytes % 16384) != 0:
             raise ValueError(f"block_bytes must be a positive multiple of 16384, got {self.block_bytes}")
         if self.hot_pool_mib <= 0 and self.cache_slots is None:
@@ -552,6 +578,8 @@ class MFlashSsdConfig:
         max_disk_bytes: int = 8 * (1024**3),
         gpu_direct_hit: bool = False,
         sparse_prefill: bool = True,
+        async_prefetch: bool = False,
+        ple_cache_rows: int = 65536,
     ) -> "MFlashSsdConfig":
         """Bit-exact bfloat16 SSD KV preset (`quant_bits=16, warm_writes=True`)."""
         return cls(
@@ -560,6 +588,8 @@ class MFlashSsdConfig:
             warm_writes=True,
             gpu_direct_hit=gpu_direct_hit,
             sparse_prefill=sparse_prefill,
+            async_prefetch=async_prefetch,
+            ple_cache_rows=ple_cache_rows,
             hot_pool_mib=hot_pool_mib,
             max_disk_bytes=max_disk_bytes,
         )
@@ -573,6 +603,8 @@ class MFlashSsdConfig:
         max_disk_bytes: int = 8 * (1024**3),
         gpu_direct_hit: bool = True,
         sparse_prefill: bool = True,
+        async_prefetch: bool = False,
+        ple_cache_rows: int = 65536,
     ) -> "MFlashSsdConfig":
         """2x SSD/hot-pool capacity INT8 preset (`quant_bits=8, warm_writes=True, gpu_direct_hit=True`)."""
         return cls(
@@ -581,6 +613,8 @@ class MFlashSsdConfig:
             warm_writes=True,
             gpu_direct_hit=gpu_direct_hit,
             sparse_prefill=sparse_prefill,
+            async_prefetch=async_prefetch,
+            ple_cache_rows=ple_cache_rows,
             hot_pool_mib=hot_pool_mib,
             max_disk_bytes=max_disk_bytes,
         )
@@ -641,6 +675,8 @@ def open_mlx_zero_copy_engine(
     engine.mlx_pool_quant_bits = quant_bits
     engine.zero_copy_gpu = True
     engine._pending_gpu_gather = None
+    engine._pending_gpu_gather_ring = [None, None]
+    engine._gather_ring_idx = 0
     return engine
 
 
@@ -667,6 +703,7 @@ class MFlashSsdQsaCache(_BaseCache):
         warm_writes: bool = True,
         gpu_direct_hit: bool = False,
         sparse_prefill: bool = True,
+        async_prefetch: bool = False,
     ) -> None:
         if quant_bits not in (8, 16):
             raise ValueError(f"quant_bits must be 8 or 16, got {quant_bits}")
@@ -686,6 +723,9 @@ class MFlashSsdQsaCache(_BaseCache):
         self.warm_writes = warm_writes
         self.gpu_direct_hit = gpu_direct_hit
         self.sparse_prefill = sparse_prefill
+        self.async_prefetch = async_prefetch
+        self._next_qsa_cache: Optional["MFlashSsdQsaCache"] = None
+        self._last_decode_gids: Optional[np.ndarray] = None
 
         self.qsa_per_page = 4 if quant_bits == 8 else 2
         self.qsa_shift = 2 if quant_bits == 8 else 1
@@ -759,11 +799,54 @@ class MFlashSsdQsaCache(_BaseCache):
         self._page_to_slot_list = []
         self._page_to_slot_mx = None
 
-    def _drain_pending_gpu_gather(self) -> None:
+    def _drain_pending_gpu_gather(self, drain_all: bool = False) -> None:
+        ring = getattr(self.engine, "_pending_gpu_gather_ring", None)
+        if ring is not None:
+            if drain_all or self.engine.cache_slots < 256:
+                for i in range(len(ring)):
+                    item = ring[i]
+                    if item is not None:
+                        mx.eval(*item)
+                        ring[i] = None
+            else:
+                idx = int(getattr(self.engine, "_gather_ring_idx", 0))
+                item = ring[idx]
+                if item is not None:
+                    mx.eval(*item)
+                    ring[idx] = None
         pending = getattr(self.engine, "_pending_gpu_gather", None)
         if pending is not None:
             mx.eval(*pending)
             self.engine._pending_gpu_gather = None
+
+    def _record_gpu_gather(self, ok: mx.array, ov: mx.array) -> None:
+        ring = getattr(self.engine, "_pending_gpu_gather_ring", None)
+        if ring is not None and self.engine.cache_slots >= 256:
+            idx = int(getattr(self.engine, "_gather_ring_idx", 0))
+            if ring[idx] is not None:
+                mx.eval(*ring[idx])
+            ring[idx] = (ok, ov)
+            self.engine._gather_ring_idx = (idx + 1) & 1
+        else:
+            self.engine._pending_gpu_gather = (ok, ov)
+
+    def _wave_cap(self) -> int:
+        div = 3 if self.engine.cache_slots >= 256 else 2
+        return max(1, (self.engine.cache_slots - 2) // div)
+
+    @property
+    def state(self) -> list[mx.array]:
+        return [
+            x
+            for x in (
+                self.tail_k,
+                self.tail_v,
+                self.index_keys,
+                self.index_position_ids,
+                self.index_block_keys,
+            )
+            if x is not None
+        ]
 
     def _pool_bf16_or_i8(self) -> Optional[mx.array]:
         return getattr(self.engine, "mlx_pool", getattr(self.engine, "mlx_pool_bf16", None))
@@ -793,6 +876,7 @@ class MFlashSsdQsaCache(_BaseCache):
         return True
 
     def trim(self, n: int) -> int:
+        self._drain_pending_gpu_gather(drain_all=True)
         n = min(self.offset, n)
         new_offset = self.offset - n
         keep_pages = new_offset // self.tokens_per_page
@@ -808,6 +892,7 @@ class MFlashSsdQsaCache(_BaseCache):
             freed = self.ssd_pages[keep_pages:]
             self.engine.free_blocks(freed)
             self._sync_pages_buf_truncate(keep_pages)
+            self._last_decode_gids = None
         elif self.tail_k is not None:
             self.tail_k = self.tail_k[..., :rem, :] if rem > 0 else None
             self.tail_v = self.tail_v[..., :rem, :] if rem > 0 else None
@@ -910,7 +995,7 @@ class MFlashSsdQsaCache(_BaseCache):
             np_packed = np.ascontiguousarray(np.array(packed, copy=False))
             new_blk_ids = self.engine.alloc_blocks(n_full_pages)
             if self.warm_writes:
-                self._drain_pending_gpu_gather()
+                self._drain_pending_gpu_gather(drain_all=True)
                 out_slots = self.engine.get_slot_scratch(n_full_pages)
                 self.engine.write_blocks_warm(
                     np.asarray(new_blk_ids, dtype=np.uint64), np_packed.ctypes.data, out_slots
@@ -981,7 +1066,7 @@ class MFlashSsdQsaCache(_BaseCache):
             self._ssd_pages_buf[: self._ssd_page_count][idx_arr], dtype=np.uint64
         )
         pool = self._pool_bf16_or_i8()
-        chunk_cap = max(1, (self.engine.cache_slots - 2) // 2)
+        chunk_cap = self._wave_cap()
 
         if pool is not None and self.head_dim % 8 == 0:
             vec_d = self.head_dim // 8
@@ -1027,7 +1112,7 @@ class MFlashSsdQsaCache(_BaseCache):
                         ],
                         output_dtypes=[mx.bfloat16, mx.bfloat16],
                     )
-                self.engine._pending_gpu_gather = (wk, wv)
+                self._record_gpu_gather(wk, wv)
                 wave_k.append(wk)
                 wave_v.append(wv)
                 pos = end
@@ -1048,17 +1133,17 @@ class MFlashSsdQsaCache(_BaseCache):
         v_view = v_flat.reshape(1, self.num_kv_heads, n * self.tokens_per_page, self.head_dim)
         return mx.array(k_view).view(mx.bfloat16), mx.array(v_view).view(mx.bfloat16)
 
-    def _gather_qsa_from_resolved_slots(
+    def _gather_qsa_from_raw_slots(
         self,
         pool: mx.array,
-        valid_arr: np.ndarray,
-        page_ids_local: np.ndarray,
         slots_u32: np.ndarray,
+        qtr_u32: np.ndarray,
+        pids_local_u32: np.ndarray,
     ) -> tuple[mx.array, mx.array]:
-        n_qsa = int(valid_arr.size)
+        n_qsa = int(slots_u32.size)
         vec_d = self.head_dim // 8
         slots_mx = mx.array(np.ascontiguousarray(slots_u32, dtype=np.uint32))
-        qtr_mx = mx.array(np.ascontiguousarray(valid_arr & self.qsa_mask, dtype=np.uint32))
+        qtr_mx = mx.array(np.ascontiguousarray(qtr_u32, dtype=np.uint32))
         if self.quant_bits == 16:
             ok, ov = _qsa_pool_gather_blocks_kernel()(
                 inputs=[pool, slots_mx, qtr_mx],
@@ -1073,7 +1158,7 @@ class MFlashSsdQsaCache(_BaseCache):
             )
         else:
             assert self._scales_mx is not None
-            pids_mx = mx.array(np.ascontiguousarray(page_ids_local, dtype=np.uint32))
+            pids_mx = mx.array(np.ascontiguousarray(pids_local_u32, dtype=np.uint32))
             ok, ov = _qsa_pool_dequant_blocks_i8_kernel()(
                 inputs=[pool, self._scales_mx, slots_mx, qtr_mx, pids_mx],
                 template=[
@@ -1089,8 +1174,19 @@ class MFlashSsdQsaCache(_BaseCache):
                 ],
                 output_dtypes=[mx.bfloat16, mx.bfloat16],
             )
-        self.engine._pending_gpu_gather = (ok, ov)
+        self._record_gpu_gather(ok, ov)
         return ok, ov
+
+    def _gather_qsa_from_resolved_slots(
+        self,
+        pool: mx.array,
+        valid_arr: np.ndarray,
+        page_ids_local: np.ndarray,
+        slots_u32: np.ndarray,
+    ) -> tuple[mx.array, mx.array]:
+        qtr_u32 = np.ascontiguousarray(valid_arr & self.qsa_mask, dtype=np.uint32)
+        pids_u32 = np.ascontiguousarray(page_ids_local, dtype=np.uint32)
+        return self._gather_qsa_from_raw_slots(pool, slots_u32, qtr_u32, pids_u32)
 
     def _fetch_qsa_block_ids_ssd_dequant_cpu_i8(
         self, valid_arr: np.ndarray, unique_pages: np.ndarray, inverse_idx: np.ndarray
@@ -1125,7 +1221,7 @@ class MFlashSsdQsaCache(_BaseCache):
         unique_pages, inverse_idx = np.unique(page_ids_local, return_inverse=True)
 
         pool = self._pool_bf16_or_i8()
-        chunk_cap = max(1, (self.engine.cache_slots - 2) // 2)
+        chunk_cap = self._wave_cap()
         if pool is not None and unique_pages.size <= chunk_cap and self.head_dim % 8 == 0:
             self._drain_pending_gpu_gather()
             global_ids = np.ascontiguousarray(pages_view[unique_pages], dtype=np.uint64)
@@ -1158,7 +1254,7 @@ class MFlashSsdQsaCache(_BaseCache):
                 wave_v.append(wv)
                 u_pos = u_end
                 v_pos = v_end
-            self._drain_pending_gpu_gather()
+            self._drain_pending_gpu_gather(drain_all=True)
             return mx.concatenate(wave_k, axis=2), mx.concatenate(wave_v, axis=2)
 
         global_ids = np.ascontiguousarray(pages_view[unique_pages], dtype=np.uint64)
@@ -1201,8 +1297,30 @@ class MFlashSsdQsaCache(_BaseCache):
             return parts_k[0], parts_v[0]
         return mx.concatenate(parts_k, axis=2), mx.concatenate(parts_v, axis=2)
 
+    def _extract_tail_complete_only(
+        self, raw_arr: np.ndarray, n_ssd_qsa_blocks: int
+    ) -> tuple[Optional[mx.array], Optional[mx.array]]:
+        if self.tail_k is None:
+            return None, None
+        n_tail_complete = self.tail_k.shape[2] // QSA_BLOCK_TOKENS
+        if n_tail_complete <= 0:
+            return None, None
+        parts_k: list[mx.array] = []
+        parts_v: list[mx.array] = []
+        for tq in range(n_tail_complete):
+            if bool(np.any(raw_arr == (n_ssd_qsa_blocks + tq))):
+                s = tq * QSA_BLOCK_TOKENS
+                e = s + QSA_BLOCK_TOKENS
+                parts_k.append(self.tail_k[:, :, s:e, :])
+                parts_v.append(self.tail_v[:, :, s:e, :])
+        if not parts_k:
+            return None, None
+        tk = parts_k[0] if len(parts_k) == 1 else mx.concatenate(parts_k, axis=2)
+        tv = parts_v[0] if len(parts_v) == 1 else mx.concatenate(parts_v, axis=2)
+        return tk, tv
+
     def _extract_tail_for_sparse(
-        self, raw_set: set[int], n_ssd_qsa_blocks: int
+        self, raw_arr: np.ndarray, n_ssd_qsa_blocks: int
     ) -> tuple[Optional[mx.array], Optional[mx.array]]:
         if self.tail_k is None:
             return None, None
@@ -1212,7 +1330,7 @@ class MFlashSsdQsaCache(_BaseCache):
         parts_k: list[mx.array] = []
         parts_v: list[mx.array] = []
         for tq in range(n_tail_complete):
-            if (n_ssd_qsa_blocks + tq) in raw_set:
+            if bool(np.any(raw_arr == (n_ssd_qsa_blocks + tq))):
                 s = tq * QSA_BLOCK_TOKENS
                 e = s + QSA_BLOCK_TOKENS
                 parts_k.append(self.tail_k[:, :, s:e, :])
@@ -1227,6 +1345,15 @@ class MFlashSsdQsaCache(_BaseCache):
         tv = parts_v[0] if len(parts_v) == 1 else mx.concatenate(parts_v, axis=2)
         return tk, tv
 
+    def _trigger_next_layer_prefetch(self) -> None:
+        if not self.async_prefetch or self._next_qsa_cache is None:
+            return
+        if self.engine.eviction_count() == 0:
+            return
+        nxt_gids = self._next_qsa_cache._last_decode_gids
+        if nxt_gids is not None and nxt_gids.size > 0:
+            self.engine.prefetch_blocks(nxt_gids)
+
     def _can_use_gpu_direct(self) -> bool:
         return (
             self.gpu_direct_hit
@@ -1240,7 +1367,6 @@ class MFlashSsdQsaCache(_BaseCache):
 
     def _fetch_sparse_qsa_gpu_direct(self, selected_qsa_blocks: mx.array) -> tuple[mx.array, mx.array]:
         self.gpu_direct_decode_calls += 1
-        self._drain_pending_gpu_gather()
         pool = self._pool_bf16_or_i8()
         assert pool is not None and self._page_to_slot_mx is not None
 
@@ -1308,12 +1434,44 @@ class MFlashSsdQsaCache(_BaseCache):
             return self._fetch_sparse_qsa_gpu_direct(selected_qsa_blocks)
 
         mx.eval(selected_qsa_blocks)
-        raw_arr = np.asarray(selected_qsa_blocks[0, 0], dtype=np.int32)
+        raw_arr = np.ascontiguousarray(selected_qsa_blocks[0, 0], dtype=np.int32)
         n_ssd_qsa_blocks = self._ssd_page_count * self.qsa_per_page
-        valid_arr = np.unique(raw_arr[(raw_arr >= 0) & (raw_arr < n_ssd_qsa_blocks)])
-        sel_k, sel_v = self._fetch_qsa_block_ids_ssd(valid_arr)
+        pool = self._pool_bf16_or_i8()
+        chunk_cap = self._wave_cap()
 
-        tk, tv = self._extract_tail_for_sparse(set(raw_arr.tolist()), n_ssd_qsa_blocks)
+        sel_k: Optional[mx.array] = None
+        sel_v: Optional[mx.array] = None
+        if (
+            pool is not None
+            and self.head_dim % 8 == 0
+            and self._ssd_page_count > 0
+            and raw_arr.size <= chunk_cap
+        ):
+            self._drain_pending_gpu_gather()
+            slots_u32, sub_u32, pidx_u32, valid_cnt, _, _ = self.engine.plan_and_read_qsa_raw(
+                raw_arr,
+                self._ssd_pages_buf,
+                self._ssd_page_count,
+                self.qsa_per_page,
+            )
+            if valid_cnt > 0:
+                sel_k, sel_v = self._gather_qsa_from_raw_slots(pool, slots_u32, sub_u32, pidx_u32)
+                if self.async_prefetch:
+                    self._last_decode_gids = np.ascontiguousarray(
+                        self._ssd_pages_buf[np.unique(pidx_u32)], dtype=np.uint64
+                    )
+                    self._trigger_next_layer_prefetch()
+        else:
+            valid_arr = np.unique(raw_arr[(raw_arr >= 0) & (raw_arr < n_ssd_qsa_blocks)])
+            sel_k, sel_v = self._fetch_qsa_block_ids_ssd(valid_arr)
+            if self.async_prefetch and valid_arr.size > 0:
+                uniq_pg = np.unique(valid_arr >> self.qsa_shift)
+                self._last_decode_gids = np.ascontiguousarray(
+                    self._ssd_pages_buf[uniq_pg], dtype=np.uint64
+                )
+                self._trigger_next_layer_prefetch()
+
+        tk, tv = self._extract_tail_for_sparse(raw_arr, n_ssd_qsa_blocks)
         if tk is not None:
             if sel_k is None:
                 return tk, tv
@@ -1322,6 +1480,195 @@ class MFlashSsdQsaCache(_BaseCache):
             empty = mx.zeros((1, self.num_kv_heads, 0, self.head_dim), dtype=mx.bfloat16)
             return empty, empty
         return sel_k, sel_v
+
+    def attend_sparse_qsa_verify(
+        self,
+        queries: mx.array,
+        selected_blocks: mx.array,
+        past_offset: int,
+        prev_tk: Optional[mx.array],
+        prev_tv: Optional[mx.array],
+        new_k: mx.array,
+        new_v: mx.array,
+        scale: float,
+    ) -> mx.array:
+        """Batched causal sparse verification over L=2..8 tokens without CPU/NumPy splitting."""
+        L = int(queries.shape[2])
+        K = int(selected_blocks.shape[-1])
+        comb_k = new_k if prev_tk is None else mx.concatenate([prev_tk, new_k], axis=2)
+        comb_v = new_v if prev_tv is None else mx.concatenate([prev_tv, new_v], axis=2)
+        prev_tail_len = 0 if prev_tk is None else int(prev_tk.shape[2])
+
+        if self._can_use_gpu_direct():
+            self.gpu_direct_decode_calls += 1
+            pool = self._pool_bf16_or_i8()
+            assert pool is not None and self._page_to_slot_mx is not None
+            sb = mx.contiguous(selected_blocks[0].reshape(-1).astype(mx.int32))
+            total_blk = L * K
+            n_ssd_qsa = self._ssd_page_count * self.qsa_per_page
+            n_comp_qsa = self.offset // QSA_BLOCK_TOKENS
+            if self.tail_k is not None:
+                t_pad = self.tokens_per_page - int(self.tail_k.shape[2])
+                tk_pad = mx.pad(self.tail_k, [(0, 0), (0, 0), (0, t_pad), (0, 0)])
+                tv_pad = mx.pad(self.tail_v, [(0, 0), (0, 0), (0, t_pad), (0, 0)])
+            else:
+                tk_pad = mx.zeros(
+                    (1, self.num_kv_heads, self.tokens_per_page, self.head_dim), dtype=mx.bfloat16
+                )
+                tv_pad = tk_pad
+            limits = mx.array([n_ssd_qsa, n_comp_qsa], dtype=mx.int32)
+            vec_d = self.head_dim // 8
+            if self.quant_bits == 16:
+                ok, ov = _qsa_pool_gather_direct_gpu_bf16_kernel()(
+                    inputs=[pool, self._page_to_slot_mx, sb, tk_pad, tv_pad, limits],
+                    template=[("NUM_KV_HEADS", self.num_kv_heads), ("VEC_D", vec_d)],
+                    grid=(vec_d, total_blk, self.num_kv_heads * QSA_BLOCK_TOKENS),
+                    threadgroup=(vec_d, 1, 1),
+                    output_shapes=[
+                        (1, self.num_kv_heads, total_blk * QSA_BLOCK_TOKENS, self.head_dim),
+                        (1, self.num_kv_heads, total_blk * QSA_BLOCK_TOKENS, self.head_dim),
+                    ],
+                    output_dtypes=[mx.bfloat16, mx.bfloat16],
+                )
+            else:
+                assert self._scales_mx is not None
+                ok, ov = _qsa_pool_gather_direct_gpu_i8_kernel()(
+                    inputs=[pool, self._scales_mx, self._page_to_slot_mx, sb, tk_pad, tv_pad, limits],
+                    template=[
+                        ("T_OUT", mx.bfloat16),
+                        ("NUM_KV_HEADS", self.num_kv_heads),
+                        ("VEC_D8", vec_d),
+                    ],
+                    grid=(vec_d, total_blk, self.num_kv_heads * QSA_BLOCK_TOKENS),
+                    threadgroup=(vec_d, 1, 1),
+                    output_shapes=[
+                        (1, self.num_kv_heads, total_blk * QSA_BLOCK_TOKENS, self.head_dim),
+                        (1, self.num_kv_heads, total_blk * QSA_BLOCK_TOKENS, self.head_dim),
+                    ],
+                    output_dtypes=[mx.bfloat16, mx.bfloat16],
+                )
+            self.engine._pending_gpu_gather = (ok, ov)
+
+            stride = K * QSA_BLOCK_TOKENS
+            outs: list[mx.array] = []
+            for t in range(L):
+                s = t * stride
+                e = s + stride
+                k_t = ok[:, :, s:e, :]
+                v_t = ov[:, :, s:e, :]
+                local_end = prev_tail_len + t + 1
+                rem_t = (past_offset + t + 1) % QSA_BLOCK_TOKENS
+                if rem_t > 0:
+                    rs = local_end - rem_t
+                    k_t = mx.concatenate([k_t, comb_k[:, :, rs:local_end, :]], axis=2)
+                    v_t = mx.concatenate([v_t, comb_v[:, :, rs:local_end, :]], axis=2)
+                outs.append(
+                    mx.fast.scaled_dot_product_attention(
+                        queries[:, :, t : t + 1, :], k_t, v_t, scale=scale, mask=None
+                    )
+                )
+            return mx.concatenate(outs, axis=2)
+
+        # Path B: SSD-spill / LRU fallback via single Rust raw union read + single gather
+        mx.eval(selected_blocks)
+        raw_2d = np.ascontiguousarray(selected_blocks[0], dtype=np.int32)
+        raw_flat = np.ascontiguousarray(raw_2d.reshape(-1), dtype=np.int32)
+        n_ssd_qsa = self._ssd_page_count * self.qsa_per_page
+        pool = self._pool_bf16_or_i8()
+        chunk_cap = self._wave_cap()
+
+        use_fast_union = (
+            pool is not None
+            and self.head_dim % 8 == 0
+            and self._ssd_page_count > 0
+            and raw_flat.size <= chunk_cap
+        )
+        per_tok_ssd_k: list[Optional[mx.array]] = [None] * L
+        per_tok_ssd_v: list[Optional[mx.array]] = [None] * L
+
+        if use_fast_union:
+            self._drain_pending_gpu_gather()
+            u_slots, _u_sub, u_pidx, u_valid, _, _ = self.engine.plan_and_read_qsa_raw(
+                raw_flat,
+                self._ssd_pages_buf,
+                self._ssd_page_count,
+                self.qsa_per_page,
+            )
+            if u_valid > 0:
+                u_pidx_v = u_pidx[:u_valid]
+                u_slots_v = u_slots[:u_valid]
+                all_slots_l: list[np.ndarray] = []
+                all_sub_l: list[np.ndarray] = []
+                all_pidx_l: list[np.ndarray] = []
+                tok_counts: list[int] = []
+                for t in range(L):
+                    r_t = raw_2d[t]
+                    valid_t = np.unique(r_t[(r_t >= 0) & (r_t < n_ssd_qsa)])
+                    cnt = int(valid_t.size)
+                    tok_counts.append(cnt)
+                    if cnt > 0:
+                        pidx_t = (valid_t >> self.qsa_shift).astype(np.uint32)
+                        match_idx = np.searchsorted(u_pidx_v, pidx_t)
+                        all_slots_l.append(u_slots_v[match_idx])
+                        all_sub_l.append((valid_t & self.qsa_mask).astype(np.uint32))
+                        all_pidx_l.append(pidx_t)
+
+                if all_slots_l:
+                    all_slots = np.ascontiguousarray(np.concatenate(all_slots_l), dtype=np.uint32)
+                    all_sub = np.ascontiguousarray(np.concatenate(all_sub_l), dtype=np.uint32)
+                    all_pidx = np.ascontiguousarray(np.concatenate(all_pidx_l), dtype=np.uint32)
+                    ok, ov = self._gather_qsa_from_raw_slots(pool, all_slots, all_sub, all_pidx)
+                    if self.async_prefetch:
+                        self._last_decode_gids = np.ascontiguousarray(
+                            self._ssd_pages_buf[np.unique(u_pidx_v)], dtype=np.uint64
+                        )
+                        self._trigger_next_layer_prefetch()
+                    pos_tok = 0
+                    for t, cnt in enumerate(tok_counts):
+                        if cnt > 0:
+                            e_tok = pos_tok + cnt * QSA_BLOCK_TOKENS
+                            per_tok_ssd_k[t] = ok[:, :, pos_tok:e_tok, :]
+                            per_tok_ssd_v[t] = ov[:, :, pos_tok:e_tok, :]
+                            pos_tok = e_tok
+        else:
+            for t in range(L):
+                r_t = raw_2d[t]
+                valid_t = np.unique(r_t[(r_t >= 0) & (r_t < n_ssd_qsa)])
+                per_tok_ssd_k[t], per_tok_ssd_v[t] = self._fetch_qsa_block_ids_ssd(valid_t)
+            if self.async_prefetch:
+                valid_all = np.unique(raw_flat[(raw_flat >= 0) & (raw_flat < n_ssd_qsa)])
+                if valid_all.size > 0:
+                    uniq_pg = np.unique(valid_all >> self.qsa_shift)
+                    self._last_decode_gids = np.ascontiguousarray(
+                        self._ssd_pages_buf[uniq_pg], dtype=np.uint64
+                    )
+                    self._trigger_next_layer_prefetch()
+
+        outs = []
+        for t in range(L):
+            parts_k: list[mx.array] = []
+            parts_v: list[mx.array] = []
+            if per_tok_ssd_k[t] is not None:
+                parts_k.append(per_tok_ssd_k[t])
+                parts_v.append(per_tok_ssd_v[t])
+            tk, tv = self._extract_tail_complete_only(raw_2d[t], n_ssd_qsa)
+            if tk is not None:
+                parts_k.append(tk)
+                parts_v.append(tv)
+            local_end = prev_tail_len + t + 1
+            rem_t = (past_offset + t + 1) % QSA_BLOCK_TOKENS
+            if rem_t > 0:
+                rs = local_end - rem_t
+                parts_k.append(comb_k[:, :, rs:local_end, :])
+                parts_v.append(comb_v[:, :, rs:local_end, :])
+            k_t = parts_k[0] if len(parts_k) == 1 else mx.concatenate(parts_k, axis=2)
+            v_t = parts_v[0] if len(parts_v) == 1 else mx.concatenate(parts_v, axis=2)
+            outs.append(
+                mx.fast.scaled_dot_product_attention(
+                    queries[:, :, t : t + 1, :], k_t, v_t, scale=scale, mask=None
+                )
+            )
+        return mx.concatenate(outs, axis=2)
 
     def fetch_sparse_qsa_prefill(
         self,
@@ -1603,23 +1950,57 @@ def install_qwen4_ssd_hook() -> None:
         position_ids: Optional[mx.array],
         mask: Optional[mx.array],
     ) -> mx.array:
-        if (
-            not isinstance(cache, MFlashSsdQsaCache)
-            or hidden_states.shape[0] != 1
-            or hidden_states.shape[1] != 1
-        ):
+        if not isinstance(cache, MFlashSsdQsaCache) or hidden_states.shape[0] != 1:
             return orig_bi_qsa(self, attention, hidden_states, cache, position_ids, mask)
 
-        projected = self._linear(attention.indexer.index_qk_proj, hidden_states)
-        selection = attention.indexer.select_from_projected(projected, cache, position_ids)
-        sparse_decode = (
-            selection is not None
-            and selection.key_len // attention.indexer.compress_ratio
-            > attention.indexer.block_topk
+        L = int(hidden_states.shape[1])
+        standard_causal = mask is None or (isinstance(mask, str) and mask == "causal")
+        past_index_len = getattr(cache, "index_offset", getattr(cache, "offset", 0))
+        sparse_start = (
+            attention.indexer.block_topk + 1
+        ) * attention.indexer.compress_ratio
+        sparse_active = (
+            not isinstance(past_index_len, mx.array)
+            and int(past_index_len) + 1 >= sparse_start
         )
+        crosses_sparse_start = (
+            not isinstance(past_index_len, mx.array)
+            and int(past_index_len) + 1
+            < sparse_start
+            <= int(past_index_len) + L
+        )
+        step = 1 if crosses_sparse_start else 8
+        if L > step and standard_causal and (sparse_active or crosses_sparse_start):
+            return mx.concatenate(
+                [
+                    self._qsa_attention(
+                        attention,
+                        hidden_states[:, idx : idx + step],
+                        cache,
+                        None if position_ids is None else position_ids[..., idx : idx + step],
+                        None,
+                    )
+                    for idx in range(0, L, step)
+                ],
+                axis=1,
+            )
 
-        if sparse_decode and not cache._can_use_gpu_direct():
-            mx.async_eval(selection.selected_blocks)
+        projected = self._linear(attention.indexer.index_qk_proj, hidden_states)
+        selection = None
+        if L <= 8:
+            selection = attention.indexer.select_from_projected(
+                projected, cache, position_ids
+            )
+            sparse_decode = (
+                selection is not None
+                and selection.key_len // attention.indexer.compress_ratio
+                > attention.indexer.block_topk
+            )
+            if sparse_decode and not cache._can_use_gpu_direct():
+                mx.async_eval(selection.selected_blocks)
+        else:
+            qsa_mask = attention.indexer.from_projected(projected, cache, position_ids)
+            sparse_decode = False
 
         q_proj, keys, values = self._linears(
             (attention.q_proj, attention.k_proj, attention.v_proj), hidden_states
@@ -1627,21 +2008,85 @@ def install_qwen4_ssd_hook() -> None:
         queries, keys, values, gate = _prepare_qkv_for_ssd(
             attention, q_proj, keys, values, cache, position_ids, None
         )
+        past_offset = cache.offset
+        prev_tk = cache.tail_k
+        prev_tv = cache.tail_v
         cache.append_kv(keys, values)
 
-        if not sparse_decode:
+        if L > 8:
             sel_k, sel_v = cache.fetch_all()
-            attn_mask = mask[..., : cache.offset] if isinstance(mask, mx.array) else None
+            if qsa_mask is not None:
+                if standard_causal:
+                    attn_mask = qsa_mask
+                elif isinstance(mask, mx.array):
+                    m = mask[..., : cache.offset]
+                    if m.dtype == mx.bool_:
+                        attn_mask = m & qsa_mask
+                    else:
+                        attn_mask = m + mx.where(qsa_mask, 0.0, -mx.inf).astype(m.dtype)
+                else:
+                    attn_mask = qsa_mask
+            elif isinstance(mask, mx.array):
+                attn_mask = mask[..., : cache.offset]
+            else:
+                attn_mask = "causal" if standard_causal else mask
             output = mx.fast.scaled_dot_product_attention(
                 queries, sel_k, sel_v, scale=attention.scale, mask=attn_mask
             )
-        else:
+        elif not sparse_decode:
+            sel_k, sel_v = cache.fetch_all()
+            if isinstance(mask, mx.array):
+                attn_mask = mask[..., : cache.offset]
+            elif standard_causal and L > 1:
+                attn_mask = "causal"
+            else:
+                attn_mask = None
+            output = mx.fast.scaled_dot_product_attention(
+                queries, sel_k, sel_v, scale=attention.scale, mask=attn_mask
+            )
+        elif L == 1:
             sel_k, sel_v = cache.fetch_sparse_qsa_decode(selection.selected_blocks)
             output = mx.fast.scaled_dot_product_attention(
                 queries, sel_k, sel_v, scale=attention.scale, mask=None
             )
+        else:
+            sparse_candidate = selection.zero_padding and standard_causal
+            if sparse_candidate:
+                output = cache.attend_sparse_qsa_verify(
+                    queries,
+                    selection.selected_blocks,
+                    past_offset,
+                    prev_tk,
+                    prev_tv,
+                    keys,
+                    values,
+                    attention.scale,
+                )
+            else:
+                eff_k, eff_v = cache.fetch_all()
+                qsa_mask = attention.indexer.build_mask(selection)
+                if qsa_mask is not None and not standard_causal and isinstance(mask, mx.array):
+                    m = mask[..., : cache.offset]
+                    if m.dtype == mx.bool_:
+                        qsa_mask = m & qsa_mask
+                    else:
+                        qsa_mask = m + mx.where(qsa_mask, 0.0, -mx.inf).astype(m.dtype)
+                output = dispatch_qsa_attention(
+                    queries,
+                    eff_k,
+                    eff_v,
+                    selection.selected_blocks,
+                    selection.query_ends,
+                    cache=cache,
+                    scale=attention.scale,
+                    block_size=attention.indexer.compress_ratio,
+                    causal=standard_causal,
+                    mask=qsa_mask,
+                    mask_factory=lambda: attention.indexer.build_mask(selection),
+                    allow_sparse_decode=True,
+                )
 
-        output = output.transpose(0, 2, 1, 3).reshape(1, 1, -1)
+        output = output.transpose(0, 2, 1, 3).reshape(1, L, -1)
         return self._linear(attention.o_proj, output * mx.sigmoid(gate))
 
     Qwen4ExpAttention.__call__ = ssd_aware_call
@@ -1658,6 +2103,8 @@ def make_qwen4_ssd_cache(
     warm_writes: bool = True,
     gpu_direct_hit: bool = False,
     sparse_prefill: bool = True,
+    async_prefetch: bool = False,
+    ple_cache_rows: Optional[int] = None,
 ) -> list[Any]:
     """Create hybrid cache list: DeltaNet ArraysCache in RAM + MFlashSsdQsaCache on SSD."""
     if config is not None:
@@ -1665,27 +2112,36 @@ def make_qwen4_ssd_cache(
         warm_writes = config.warm_writes
         gpu_direct_hit = config.gpu_direct_hit
         sparse_prefill = config.sparse_prefill
+        async_prefetch = config.async_prefetch
+        if ple_cache_rows is None:
+            ple_cache_rows = config.ple_cache_rows
 
     install_qwen4_ssd_hook()
+    if ple_cache_rows is not None:
+        set_qwen4_ple_cache_rows(language_model, int(ple_cache_rows))
     inner: Qwen4ExpModel = language_model.model
     args = language_model.args
     caches: list[Any] = []
+    qsa_caches: list[MFlashSsdQsaCache] = []
     for idx, layer in enumerate(inner.layers):
         if layer.is_linear:
             caches.append(ArraysCache(size=4 if "ple" in layer else 2))
         else:
-            caches.append(
-                MFlashSsdQsaCache(
-                    engine=engine,
-                    layer_idx=idx,
-                    num_kv_heads=args.num_key_value_heads,
-                    head_dim=args.head_dim,
-                    quant_bits=quant_bits,
-                    warm_writes=warm_writes,
-                    gpu_direct_hit=gpu_direct_hit,
-                    sparse_prefill=sparse_prefill,
-                )
+            q_cache = MFlashSsdQsaCache(
+                engine=engine,
+                layer_idx=idx,
+                num_kv_heads=args.num_key_value_heads,
+                head_dim=args.head_dim,
+                quant_bits=quant_bits,
+                warm_writes=warm_writes,
+                gpu_direct_hit=gpu_direct_hit,
+                sparse_prefill=sparse_prefill,
+                async_prefetch=async_prefetch,
             )
+            caches.append(q_cache)
+            qsa_caches.append(q_cache)
+    for i, q_cache in enumerate(qsa_caches):
+        q_cache._next_qsa_cache = qsa_caches[(i + 1) % len(qsa_caches)]
     return caches
 
 
@@ -1702,6 +2158,8 @@ def create_qwen4_ssd_session(
             warm_writes=config.warm_writes,
             gpu_direct_hit=config.gpu_direct_hit,
             sparse_prefill=config.sparse_prefill,
+            async_prefetch=config.async_prefetch,
+            ple_cache_rows=config.ple_cache_rows,
             hot_pool_mib=config.hot_pool_mib,
             cache_slots=config.cache_slots,
             block_bytes=config.block_bytes,
@@ -1712,3 +2170,160 @@ def create_qwen4_ssd_session(
     engine = open_mlx_zero_copy_engine(config=config)
     caches = make_qwen4_ssd_cache(language_model, engine, config=config)
     return engine, caches
+
+
+def load_qwen4_mtp_drafter(model_path: str | Path) -> Any:
+    """Load the bundled Qwen4-Exp Multi-Token Prediction (MTP) drafter from a checkpoint."""
+    from mlx_vlm.speculative.drafters.qwen4_exp_mtp.split import Qwen4ExpMTPSplitter
+
+    p = Path(model_path)
+    cfg = json.loads((p / "config.json").read_text())
+    return Qwen4ExpMTPSplitter().load(p, source_config=cfg)
+
+
+def generate_qwen4_mtp_ssd(
+    language_model: Any,
+    draft_model: Any,
+    caches: list[Any],
+    prompt_ids: list[int],
+    max_new_tokens: int = 32,
+    *,
+    draft_block_size: int = 4,
+    eos_ids: Optional[set[int]] = None,
+    chunk_size: int = 512,
+    clear_cache_interval: int = 4096,
+) -> tuple[list[int], dict[str, Any]]:
+    """Prefill in chunks and decode with native Qwen4 MTP speculative verification over SSD KV."""
+    import time
+    from mlx_vlm.speculative.mtp import _mtp_rounds
+
+    if max_new_tokens <= 0:
+        return [], {"prefill_tok_s": 0.0, "decode_tok_s": 0.0, "steady_decode_tok_s": 0.0}
+
+    n_prompt = len(prompt_ids)
+    t_pf0 = time.perf_counter()
+    pos = 0
+    last_out = None
+    last_chunk: list[int] = []
+    while pos < n_prompt:
+        end = min(pos + chunk_size, n_prompt)
+        last_chunk = prompt_ids[pos:end]
+        chunk_mx = mx.array([last_chunk], dtype=mx.int32)
+        if end == n_prompt:
+            last_out = language_model(
+                chunk_mx,
+                cache=caches,
+                return_hidden=True,
+                return_shared_kv=True,
+            )
+            mx.eval(last_out.logits, last_out.hidden_states[-1])
+        else:
+            out = language_model(chunk_mx, cache=caches)
+            mx.eval(out.logits[0, -1])
+        pos = end
+        if clear_cache_interval > 0 and (pos % clear_cache_interval == 0 or pos == n_prompt):
+            mx.clear_cache()
+    t_pf1 = time.perf_counter()
+    prefill_s = t_pf1 - t_pf0
+
+    first_logits = last_out.logits[0, -1]
+    first_tok = int(mx.argmax(first_logits, axis=-1).item())
+    hidden = last_out.hidden_states[-1]
+    prompt_tail_mx = mx.array([last_chunk], dtype=mx.int32)
+    mx.eval(hidden)
+
+    generated: list[int] = [first_tok]
+    if eos_ids and first_tok in eos_ids:
+        return generated, {
+            "prefill_s": prefill_s,
+            "prefill_tok_s": round(n_prompt / max(prefill_s, 1e-9), 1),
+            "decode_tok_s": 0.0,
+            "steady_decode_tok_s": 0.0,
+            "acceptance_rate": None,
+            "mean_accepted_tokens": None,
+            "mtp_rounds": 0,
+            "total_accepted_drafts": 0,
+            "mean_tokens_per_round": 0.0,
+            "draft_acceptance_rate": 0.0,
+        }
+
+    mtp_rounds = 0
+    total_accepted_drafts = 0
+    total_proposed_drafts = 0
+    total_emitted_in_rounds = 0
+    orig_accept = getattr(draft_model, "accept_verified_tokens", None)
+
+    if callable(orig_accept):
+        def _tracked_accept(
+            verify_hidden,
+            draft_tokens,
+            accepted,
+            new_tokens,
+            sampler,
+            token_dtype=mx.int32,
+            greedy=False,
+        ):
+            nonlocal mtp_rounds, total_accepted_drafts, total_proposed_drafts, total_emitted_in_rounds
+            mtp_rounds += 1
+            total_accepted_drafts += int(accepted)
+            total_proposed_drafts += int(draft_tokens.shape[1]) if draft_tokens is not None else 0
+            total_emitted_in_rounds += len(new_tokens) if new_tokens is not None else 0
+            return orig_accept(
+                verify_hidden,
+                draft_tokens,
+                accepted,
+                new_tokens,
+                sampler,
+                token_dtype,
+                greedy,
+            )
+
+        draft_model.accept_verified_tokens = _tracked_accept
+
+    t_dec0 = time.perf_counter()
+    t_steady0: Optional[float] = None
+    try:
+        gen_iter = _mtp_rounds(
+            language_model,
+            draft_model,
+            caches,
+            hidden,
+            getattr(last_out, "shared_kv_states", None) or {},
+            prompt_tokens=prompt_tail_mx,
+            first_bonus=first_tok,
+            max_tokens=max_new_tokens,
+            sampler=lambda lg: mx.argmax(lg, axis=-1),
+            draft_block_size=draft_block_size,
+            token_dtype=mx.int32,
+            greedy_sampling=True,
+        )
+        for idx_tok, (tok_id, _) in enumerate(gen_iter):
+            if idx_tok == 1:
+                t_steady0 = time.perf_counter()
+            generated.append(int(tok_id))
+            if eos_ids and int(tok_id) in eos_ids:
+                break
+    finally:
+        if callable(orig_accept):
+            draft_model.accept_verified_tokens = orig_accept
+    t_dec1 = time.perf_counter()
+
+    n_step = max(0, len(generated) - 1)
+    decode_s = t_dec1 - t_dec0
+    steady_s = (t_dec1 - t_steady0) if (t_steady0 is not None and n_step > 1) else decode_s
+    steady_n = max(1, n_step - 1) if (t_steady0 is not None and n_step > 1) else n_step
+
+    stats_fn = getattr(draft_model, "stats", None)
+    d_stats = stats_fn() if callable(stats_fn) else {}
+    return generated, {
+        "prefill_s": round(prefill_s, 3),
+        "prefill_tok_s": round(n_prompt / max(prefill_s, 1e-9), 1),
+        "decode_s": round(decode_s, 3),
+        "decode_tok_s": round(n_step / max(decode_s, 1e-9), 1) if n_step > 0 else 0.0,
+        "steady_decode_tok_s": round(steady_n / max(steady_s, 1e-9), 1) if n_step > 0 else 0.0,
+        "mtp_rounds": mtp_rounds,
+        "total_accepted_drafts": total_accepted_drafts,
+        "mean_tokens_per_round": round(total_emitted_in_rounds / mtp_rounds, 3) if mtp_rounds > 0 else 0.0,
+        "draft_acceptance_rate": round(total_accepted_drafts / total_proposed_drafts, 3) if total_proposed_drafts > 0 else 0.0,
+        "drafter_stats": d_stats,
+    }
