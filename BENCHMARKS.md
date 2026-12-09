@@ -384,11 +384,24 @@ Measured on intact `Qwen4-35B-A3B-oQ2.5e-mtp` (`13.519 GiB` active, `32,768` tok
   1. **Zero rollback waste (`optimistic_decode_rollbacks=0`):** At `32K` across `256M` (`210K` evictions) and `128M` (`557K` evictions), at least one QSA layer still misses per decode step, so the adaptive hook stayed cleanly in overlapped `ensure_qsa_resident` + dynamic zero-copy `mlx_b2s` Metal gather mode without wasting tokens on rollbacks.
   2. **Sustained SSD-spill gains (`64/64` exact parity):** Under heavy `128 MiB` SSD spill (`320 MiB` KV), O(1) `ensure_qsa_resident`, overlapped QKV+I/O, and zero-upload `mlx_b2s` Metal kernels pushed 32K steady decode to **`26.30 tok/s`** (`66.0%` mean / `91%` max GPU), while a **`256 MiB`** hot pool reached **`31.45 tok/s`** (`73.4%` mean / `90%` max GPU) with zero token drift (`64/64` exact match vs `512M`).
 
+---
 
+## Round 11 — Configurable 4-Bit Asymmetric Group-Wise KV Quantization (`quant_bits=4`, `kv_group_size=64`, `MFlashSsdConfig.int4_turbo`)
 
+Added configurable 4-bit asymmetric group-wise KV quantization (`quant_bits=4`, `kv_group_size` in `{32, 64, 128, 256}`, default `64`, preset `MFlashSsdConfig.int4_turbo`):
+- **Page Packing (`32` tokens / `8` QSA blocks per 16 KiB SSD page):** Packs `2 * H_kv * 32 * (head_dim / 2) = 16,384` bytes/page for `H_kv=2, head_dim=256`, cutting SSD KV footprint **`4×` vs `bf16`** and **`2×` vs `int8`** (`160.16 MiB` at `32K` vs `320.0 MiB` `int8` and `640.16 MiB` `bf16`) with zero Rust engine changes (`qsa_per_page=8`).
+- **Vectorized Metal 4-Bit Dequant-Gather Kernels:** Per-page group-wise `[scale, bias]` `bfloat16` parameters (`(n_pages, 2, H_kv, 32, n_groups, 2)`) add `~20 MiB` at `32K` (`qsa_ram_mb=121.66–122.07 MiB`) while 4-byte `uint` coalesced loads dequantize 8 packed 4-bit nibbles per instruction across dequant, static GPU-direct, and dynamic `mlx_b2s` Metal kernels.
 
+Measured on intact `Qwen4-35B-A3B-oQ2.5e-mtp` (`13.519 GiB` active, `quant_bits=4, kv_group_size=64`, `ple_cache_rows=65536`, `async_prefetch=True`, `mx.set_wired_limit=16.50 GiB`, 50 ms `ioreg` GPU sampling):
 
+| Scenario (`pool`) | Context | Prefill Speed | Decode Overall / Steady / Tail-32 | GPU Util (Mean / P95 / Max) | QSA RAM / SSD / Peak | Hits / Misses / Evict | Recall / Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Prose GPU-Direct (`256 MiB`)** | `32,768` | **`508.3 tok/s`** | `37.58` / **`38.00`** / **`38.92 tok/s`** | **`89.6%`** / **`94.9%`** / **`97%`** | `122.07M` / **`160.16M`** / `16.371G` | `330,099` / **`0`** / **`0`** | `—` |
+| **Prose SSD Spill (`128 MiB`)** | `32,768` | `498.7 tok/s` | `30.40` / **`30.78`** / **`30.95 tok/s`** | `74.6%` / `79.7%` / `91%` | `122.07M` / **`160.16M`** / `16.368G` | `356,849` / `117,464` / `119,522` | `—` |
+| **Needle GPU-Direct (`256 MiB`)** | `32,750` | `507.3 tok/s` | `32.70` / `33.62` / `34.78 tok/s` | `83.0%` / `94.0%` / `97%` | `121.66M` / `160.16M` / `15.369G` | `331,247` / **`0`** / **`0`** | **`needle_ok=True`** (`amber-lynx-731`, `418 Hz`) |
+| **Needle SSD Spill (`128 MiB`)** | `32,750` | `494.7 tok/s` | `27.60` / `27.89` / `24.90 tok/s` | `70.2%` / `80.0%` / `93%` | `121.66M` / `160.16M` / `16.371G` | `364,147` / `120,890` / `122,948` | **`needle_ok=True`** (**`64/64` parity** vs `256M`) |
 
-
-
+- **Comparison vs. Round 10 `int8_fast` at `32K`:**
+  1. **`256 MiB` pool eliminates all SSD evictions (`210K → 0`):** Because `32K` KV shrinks from `320.0 MiB` (`int8`) to `160.16 MiB` (`int4`), the entire `32K` KV cache stays resident inside `256 MiB`, raising steady decode from `31.38 → 38.00 tok/s` (`31.45 → 38.92 tok/s` tail-32, **+21–24%**) and mean GPU utilization from **`73.4% → 89.6%`** (`97%` max).
+  2. **`128 MiB` heavy-spill pool (`557K → 119.5K` evictions):** Under forced spill, `4`-bit doubles tokens per page (`32` vs `16`) and cuts evictions **`4.7×`**, lifting steady decode from `26.30 → 30.78 tok/s` (**+17.0%**) and mean GPU utilization from **`66.0% → 74.6%`** (`91%` max), with **`64/64` token parity** and exact 32K needle recall (`"amber-lynx-731"`, `"418 Hz"`).
 

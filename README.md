@@ -11,10 +11,11 @@ A Mac-native split-phase NVMe SSD KV-cache offloading engine for **Apple Silicon
 1. **Zero-Copy Metal Unified Pool (`src/lib.rs`, `src/metal_shim.mm`)**:
    - Allocates the KV hot pool directly inside an MLX-backed Metal Unified Memory buffer (`open_mlx_zero_copy_engine`), so NVMe `F_NOCACHE` pread misses land in GPU-accessible memory with **0 CPU→GPU copies**.
 2. **Write-Through Warm Pool (`warm_writes=True`)**:
-   - Completed 16 KiB KV pages (8 tokens in `bf16`, 16 tokens in `int8`) flush asynchronously to SSD via `F_NOCACHE` while immediately populating the LRU hot pool, avoiding immediate read-back overhead.
+   - Completed 16 KiB KV pages (8 tokens in `bf16`, 16 tokens in `int8`, 32 tokens in `int4`) flush asynchronously to SSD via `F_NOCACHE` while immediately populating the LRU hot pool, avoiding immediate read-back overhead.
 3. **Configurable Quantization & Fast-Path Dispatch (`MFlashSsdConfig`)**:
    - **`quant_bits=16` (`MFlashSsdConfig.exact`)**: Bit-exact `bfloat16` SSD pages matching native `QSAKVCache`.
    - **`quant_bits=8` (`MFlashSsdConfig.int8_fast`)**: Per-token symmetric `int8` SSD pages + Metal dequant-gather kernels, halving SSD usage and doubling hot-pool capacity.
+   - **`quant_bits=4` (`MFlashSsdConfig.int4_turbo`)**: Configurable asymmetric group-wise 4-bit SSD pages (`kv_group_size=32|64|128|256`, default `64`) + vectorized Metal dequant-gather kernels, cutting SSD footprint `4×` vs `bf16` (`2×` vs `int8`) so a full `32K` KV fits inside a `256 MiB` pool with `0` evictions (and `100K` fits inside `512 MiB`).
    - **`gpu_direct_hit=True`**: Skips CPU/Rust FFI sync on the GPU when `eviction_count() == 0` (zero per-layer `mx.eval()` barriers). Once evictions begin (`eviction_count() > 0`), decode seamlessly transitions to a Rust-maintained unified-memory `block_to_slot` LUT (`mlx_block_to_slot`), O(1) `ensure_qsa_resident` residency checks overlapped with GPU QKV+RoPE execution, dynamic Metal gather kernels, and whole-token adaptive optimistic zero-sync decode with rollback protection.
    - **`async_prefetch=True`**: Overlaps next-layer SSD block prefetch (`prefetch_blocks`) asynchronously with current-layer Metal gather and DeltaNet execution under SSD spill.
    - **`ple_cache_rows=65536`**: Caches hot mmap'd Qwen4 Per-Layer Embedding (PLE) rows in RAM across prefill and decode.
@@ -70,10 +71,11 @@ model_view = prepare_qwen4_external_ple_view(
 model, processor = mlx_vlm.load(str(model_view))
 lm = model.language_model
 
-# Choose bit-exact bf16 or 2x-capacity int8 preset:
-# Use hot_pool_mib=128 (or 512 with wired_limit=16.5 GiB) for intact oQ2.5e-mtp VLM on 24 GiB Macs
+# Choose bit-exact bf16, 2x-capacity int8, or 4x-capacity int4 preset:
+# Use hot_pool_mib=128 (or 256/512 with wired_limit=16.5 GiB) for intact oQ2.5e-mtp VLM on 24 GiB Macs
 # cfg = MFlashSsdConfig.exact("/tmp/qwen4_kv.mflashkv", hot_pool_mib=128, gpu_direct_hit=True)
-cfg = MFlashSsdConfig.int8_fast("/tmp/qwen4_kv.mflashkv", hot_pool_mib=512)
+# cfg = MFlashSsdConfig.int8_fast("/tmp/qwen4_kv.mflashkv", hot_pool_mib=512)
+cfg = MFlashSsdConfig.int4_turbo("/tmp/qwen4_kv.mflashkv", hot_pool_mib=256, kv_group_size=64)
 
 engine, caches = create_qwen4_ssd_session(lm, cfg)
 try:
@@ -91,7 +93,8 @@ finally:
 
 | Option | Default | Description |
 |---|---:|---|
-| `quant_bits` | `16` | `16` (`bfloat16`, bit-exact) or `8` (symmetric `int8`, 2× hot-pool & SSD capacity) |
+| `quant_bits` | `16` | `16` (`bfloat16`, bit-exact), `8` (symmetric `int8`, `2×` capacity), or `4` (asymmetric group-wise `int4`, `4×` capacity) |
+| `kv_group_size` | `64` | Group size for `quant_bits=4` asymmetric quantization (power of 2 dividing `head_dim`: `32 \| 64 \| 128 \| 256`) |
 | `warm_writes` | `True` | Populate hot LRU pool directly when flushing new pages to SSD |
 | `gpu_direct_hit` | `False` | Bypass CPU/Rust FFI sync via direct GPU page-to-slot table while `eviction_count == 0` |
 | `sparse_prefill` | `True` | Compact prior SSD KV blocks during chunked prefill (`< 90%` selected blocks) |
@@ -109,6 +112,8 @@ finally:
 | **32K SSD Spill (`128M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast, async_prefetch=True`) | **`32,768`** | `463.8` / **`26.30 tok/s`** (`66.0%` mean / `91%` max GPU) | `545K` misses / `557K` evictions (`320 MiB` SSD) | **`16.34 GiB`** | `64/64` exact greedy match (`needle_ok=True` in Round 8) |
 | **32K Moderate Spill (`256M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, dynamic `mlx_b2s`) | **`32,768`** | `483.7` / **`31.38–31.45 tok/s`** (`73.4%` mean / `90%` max GPU) | `206K` misses / `210K` evictions (`630` dynamic calls) | **`16.71 GiB`** | `64/64` exact greedy match vs `512M` reference |
 | **32K GPU-Direct (`512M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, wired `16.5G`) | **`32,768`** | **`516.5` / `40.79–41.43 tok/s` (`93.3%` mean GPU)** | `0` misses (`646,980` hits, `320 MiB` in `512M` pool) | **`15.60–16.35 GiB`** | `64/64` exact greedy match; `29.1 tok/s` (`88.0%` GPU) w/ MTP |
+| **32K `int4_turbo` GPU-Direct (`256M`)** | `oQ2.5e-mtp` intact VLM (`quant_bits=4, kv_group_size=64`) | **`32,768`** | **`508.3` / `38.00–38.92 tok/s` (`89.6%` mean / `97%` max GPU)** | `122.07 MiB` RAM (`0` misses/evict, **`160.16 MiB` SSD**) | `16.37 GiB` | **`needle_ok=True`** (`"amber-lynx-731"`, `"418 Hz"`) |
+| **32K `int4_turbo` Spill (`128M`)** | `oQ2.5e-mtp` intact VLM (`quant_bits=4, kv_group_size=64`) | **`32,768`** | `498.7` / **`30.78–30.95 tok/s` (`74.6%` mean / `91%` max GPU)** | `117K` misses / `120K` evictions (**`160.16 MiB` SSD**) | `16.37 GiB` | **`needle_ok=True`** (`64/64` exact parity vs `256M`) |
 | **100K Chat-Templated Needle** | `oQ2.5e-mtp` intact VLM (`512M`, `int8_fast`, wired `16.5G`) | **`99,999`** | `327.1–442.3` (`<=60K`) / **`17.7 tok/s`** (`98.6%` hit) | **`316.91 MiB` vs `2,262.09 MiB`** (**`1.90 GiB` saved**) | **`15.70 GiB`** *(flat 60K→100K)* | **`needle_ok=True`** *(exact sentence recalled)* |
 | **140K+ Context Push** | 2-bit Qwen4 (`512M` pool, `int8_fast`, sparse prefill) | **`140,071`** | `128.6–458.6 tok/s` prefill / `23.8 tok/s` (`100K`) | **`443.6 MiB` vs `~3,168 MiB`** | **`15.76 GiB`** *(flat 50K→140K)* | 100% sparse compacted prefill beyond `60K` |
 

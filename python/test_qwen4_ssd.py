@@ -362,7 +362,7 @@ def test_ssd_config_and_session() -> None:
     assert cfg_fast.resolved_cache_slots == (8 * 1024 * 1024) // 16384
 
     for bad_kwargs in [
-        {"quant_bits": 4},
+        {"quant_bits": 3},
         {"gpu_direct_hit": True, "warm_writes": False},
         {"block_bytes": 1234},
         {"cache_slots": 2},
@@ -1139,6 +1139,312 @@ def test_dynamic_gpu_direct_and_b2s_eviction() -> None:
     print("[PASS] test_dynamic_gpu_direct_and_b2s_eviction (miss_mask, bf16/int8 parity, trim b2s invalidation)")
 
 
+def test_int4_ssd_quantization() -> None:
+    rng = np.random.default_rng(1414)
+    scale = HEAD_DIM**-0.5
+
+    # 1. Config preset & kv_group_size validation
+    cfg4 = MFlashSsdConfig.int4_turbo(STORE_PATH, kv_group_size=32)
+    assert cfg4.quant_bits == 4 and cfg4.kv_group_size == 32 and cfg4.warm_writes is True
+    for bad_gs in (4, 48, 512):
+        failed = False
+        try:
+            MFlashSsdConfig.int4_turbo(STORE_PATH, kv_group_size=bad_gs)
+        except ValueError:
+            failed = True
+        assert failed, f"expected ValueError for invalid kv_group_size={bad_gs}"
+
+    # 2. All 32 offset % 32 residues (2052..2083) on GPU-direct True & False (SDPA diff < 0.12)
+    for gpu_direct in (False, True):
+        slots = 128
+        for target_len in range(2052, 2084):
+            if os.path.exists(STORE_PATH):
+                os.remove(STORE_PATH)
+            engine = open_mlx_zero_copy_engine(
+                STORE_PATH,
+                block_bytes=BLOCK_BYTES,
+                cache_slots=slots,
+                max_disk_bytes=128 * 1024 * 1024,
+                num_kv_heads=NUM_KV_HEADS,
+                head_dim=HEAD_DIM,
+                quant_bits=4,
+            )
+            try:
+                ref = QSAKVCache()
+                ssd = MFlashSsdQsaCache(
+                    engine=engine,
+                    layer_idx=0,
+                    num_kv_heads=NUM_KV_HEADS,
+                    head_dim=HEAD_DIM,
+                    quant_bits=4,
+                    kv_group_size=64,
+                    warm_writes=True,
+                    gpu_direct_hit=gpu_direct,
+                )
+                k_full, v_full = make_kv(rng, target_len)
+                rk, rv = ref.update_and_fetch(k_full, v_full)
+                ssd.append_kv(k_full, v_full)
+                assert ssd.offset == target_len
+                if gpu_direct:
+                    assert engine.eviction_count() == 0
+
+                n_comp_qsa = target_len // QSA_BLOCK_TOKENS
+                picks = np.sort(rng.choice(n_comp_qsa, size=64, replace=False)).astype(np.int32)
+                sk, sv = ssd.fetch_sparse_qsa_decode(mx.array(picks.reshape(1, 1, 64), dtype=mx.int32))
+                q = mx.array(rng.normal(0.0, 0.5, size=(1, 16, 1, HEAD_DIM)).astype(np.float32)).astype(
+                    mx.bfloat16
+                )
+                out_ssd = mx.fast.scaled_dot_product_attention(q, sk, sv, scale=scale, mask=None)
+
+                n_ssd_pages = ssd._ssd_page_count
+                n_ssd_qsa = n_ssd_pages * 8
+                expected_toks: list[int] = []
+                if gpu_direct:
+                    for qb in picks.tolist():
+                        expected_toks.extend(range(qb * 4, qb * 4 + 4))
+                    rem = target_len % 4
+                    if rem > 0:
+                        expected_toks.extend(range(target_len - rem, target_len))
+                    mask_idx = mx.array(expected_toks, dtype=mx.int32)
+                    out_ref = mx.fast.scaled_dot_product_attention(
+                        q, rk[:, :, mask_idx, :], rv[:, :, mask_idx, :], scale=scale, mask=None
+                    )
+                else:
+                    valid_ssd = np.unique(picks[picks < n_ssd_qsa])
+                    for qb in valid_ssd.tolist():
+                        expected_toks.extend(range(qb * 4, qb * 4 + 4))
+                    tail_len = target_len % 32
+                    tail_start = n_ssd_pages * 32
+                    n_tc = tail_len // 4
+                    for tq in range(n_tc):
+                        if (n_ssd_qsa + tq) in set(picks.tolist()):
+                            expected_toks.extend(range(tail_start + tq * 4, tail_start + (tq + 1) * 4))
+                    if tail_len % 4 > 0:
+                        expected_toks.extend(range(tail_start + n_tc * 4, target_len))
+                    mask_bool = np.zeros((1, 1, 1, target_len), dtype=bool)
+                    mask_bool[0, 0, 0, expected_toks] = True
+                    out_ref = mx.fast.scaled_dot_product_attention(
+                        q, rk, rv, scale=scale, mask=mx.array(mask_bool)
+                    )
+                mx.eval(out_ssd, out_ref)
+                sdpa_diff = float(
+                    mx.max(mx.abs(out_ssd.astype(mx.float32) - out_ref.astype(mx.float32))).item()
+                )
+                assert sdpa_diff < 0.12, f"int4 SDPA diff {sdpa_diff} at len={target_len} gd={gpu_direct}"
+            finally:
+                engine.close()
+
+    # 3. Configurable kv_group_size in (32, 64, 128) + zero_copy=False CPU fallback
+    for gs in (32, 64, 128):
+        for zero_copy in (True, False):
+            if os.path.exists(STORE_PATH):
+                os.remove(STORE_PATH)
+            engine = (
+                open_mlx_zero_copy_engine(
+                    STORE_PATH,
+                    block_bytes=BLOCK_BYTES,
+                    cache_slots=128,
+                    max_disk_bytes=128 * 1024 * 1024,
+                    quant_bits=4,
+                )
+                if zero_copy
+                else MFlashKvEngine(
+                    STORE_PATH,
+                    block_bytes=BLOCK_BYTES,
+                    cache_slots=128,
+                    max_disk_bytes=128 * 1024 * 1024,
+                )
+            )
+            try:
+                ref = QSAKVCache()
+                ssd = MFlashSsdQsaCache(
+                    engine=engine,
+                    layer_idx=0,
+                    num_kv_heads=NUM_KV_HEADS,
+                    head_dim=HEAD_DIM,
+                    quant_bits=4,
+                    kv_group_size=gs,
+                    warm_writes=zero_copy,
+                    gpu_direct_hit=zero_copy,
+                )
+                k_full, v_full = make_kv(rng, 200)  # 6 full pages (192) + 8 tail tokens
+                rk, rv = ref.update_and_fetch(k_full, v_full)
+                ssd.append_kv(k_full, v_full)
+                fk, fv = ssd.fetch_all()
+                q = mx.array(rng.normal(0.0, 0.5, size=(1, 16, 1, HEAD_DIM)).astype(np.float32)).astype(
+                    mx.bfloat16
+                )
+                out_all = mx.fast.scaled_dot_product_attention(q, fk, fv, scale=scale, mask=None)
+                out_ref = mx.fast.scaled_dot_product_attention(q, rk, rv, scale=scale, mask=None)
+                mx.eval(out_all, out_ref)
+                diff_all = float(mx.max(mx.abs(out_all.astype(mx.float32) - out_ref.astype(mx.float32))).item())
+                assert diff_all < 0.12, f"int4 fetch_all diff={diff_all} gs={gs} zc={zero_copy}"
+
+                picks = np.array([0, 7, 15, 23, 39, 47], dtype=np.int32)
+                sk, sv = ssd.fetch_sparse_qsa_decode(mx.array(picks.reshape(1, 1, -1), dtype=mx.int32))
+                out_sp = mx.fast.scaled_dot_product_attention(q, sk, sv, scale=scale, mask=None)
+                mask_bool = np.zeros((1, 1, 1, 200), dtype=bool)
+                for qb in picks.tolist():
+                    mask_bool[0, 0, 0, qb * 4 : qb * 4 + 4] = True
+                out_sp_ref = mx.fast.scaled_dot_product_attention(
+                    q, rk, rv, scale=scale, mask=mx.array(mask_bool)
+                )
+                mx.eval(out_sp, out_sp_ref)
+                diff_sp = float(mx.max(mx.abs(out_sp.astype(mx.float32) - out_sp_ref.astype(mx.float32))).item())
+                assert diff_sp < 0.12, f"int4 sparse diff={diff_sp} gs={gs} zc={zero_copy}"
+            finally:
+                engine.close()
+
+    # 4. Dynamic mlx_b2s eviction + miss_mask + L=4 page-crossing attend_sparse_qsa_verify
+    if os.path.exists(STORE_PATH):
+        os.remove(STORE_PATH)
+    engine = open_mlx_zero_copy_engine(
+        STORE_PATH,
+        block_bytes=BLOCK_BYTES,
+        cache_slots=256,
+        max_disk_bytes=128 * 1024 * 1024,
+        quant_bits=4,
+    )
+    try:
+        ssd0 = MFlashSsdQsaCache(
+            engine=engine,
+            layer_idx=0,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=4,
+            kv_group_size=64,
+            warm_writes=True,
+            gpu_direct_hit=True,
+        )
+        ssd1 = MFlashSsdQsaCache(
+            engine=engine,
+            layer_idx=1,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=4,
+            kv_group_size=64,
+            warm_writes=True,
+            gpu_direct_hit=True,
+        )
+        ref0 = QSAKVCache()
+        k0, v0 = make_kv(rng, 31 * 32 + 30)  # 1022 tokens (crosses 32-tok boundary in L=4 verify)
+        k1, v1 = make_kv(rng, 240 * 32)
+        rk0, rv0 = ref0.update_and_fetch(k0, v0)
+        ssd0.append_kv(k0, v0)
+        ssd1.append_kv(k1, v1)
+        assert engine.eviction_count() > 0
+
+        b2s_np = np.array(engine.mlx_block_to_slot, copy=False)
+        ev_qsa = [i * 8 for i, gid in enumerate(ssd0.ssd_pages) if b2s_np[gid] == 0xFFFFFFFF]
+        res_qsa = [i * 8 for i, gid in enumerate(ssd0.ssd_pages) if b2s_np[gid] != 0xFFFFFFFF]
+        assert ev_qsa and res_qsa
+        _pk, _pv, mm = ssd0._fetch_sparse_qsa_dynamic_gpu(
+            mx.array([[[ev_qsa[0], res_qsa[0]]]], dtype=mx.int32)
+        )
+        mx.eval(mm)
+        assert mm.tolist() == [1, 0]
+
+        k_new, v_new = make_kv(rng, 4)
+        q4 = mx.array(rng.normal(0.0, 0.5, size=(1, 16, 4, HEAD_DIM)).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+        sel_rows = []
+        ref_outs = []
+        for t in range(4):
+            rk_step, rv_step = ref0.update_and_fetch(k_new[:, :, t : t + 1, :], v_new[:, :, t : t + 1, :])
+            n_comp = (1022 + t + 1) // 4
+            picks = np.sort(rng.choice(n_comp, size=16, replace=False)).astype(np.int32)
+            sel_rows.append(picks)
+            mask_b = np.zeros((1, 1, 1, ref0.offset), dtype=bool)
+            for qb in picks.tolist():
+                mask_b[0, 0, 0, qb * 4 : qb * 4 + 4] = True
+            rem_t = ref0.offset % 4
+            if rem_t > 0:
+                mask_b[0, 0, 0, ref0.offset - rem_t :] = True
+            ref_outs.append(
+                mx.fast.scaled_dot_product_attention(
+                    q4[:, :, t : t + 1, :], rk_step, rv_step, scale=scale, mask=mx.array(mask_b)
+                )
+            )
+        out_ref4 = mx.concatenate(ref_outs, axis=2)
+        sel_mx4 = mx.array(np.stack(sel_rows, axis=0)[None, ...], dtype=mx.int32)
+
+        past_off = ssd0.offset
+        prev_tk, prev_tv = ssd0.tail_k, ssd0.tail_v
+        ssd0.append_kv(k_new, v_new)
+        out_bat4 = ssd0.attend_sparse_qsa_verify(
+            q4, sel_mx4, past_off, prev_tk, prev_tv, k_new, v_new, scale
+        )
+        mx.eval(out_ref4, out_bat4)
+        diff4 = float(mx.max(mx.abs(out_ref4.astype(mx.float32) - out_bat4.astype(mx.float32))).item())
+        assert diff4 < 0.12, f"int4 L=4 verify SDPA diff={diff4}"
+        assert ssd0.trim(35) == 35
+    finally:
+        engine.close()
+
+    # 5. Trim across 32-token pages + checkpoint / export_metadata / restore_metadata roundtrip
+    if os.path.exists(STORE_PATH):
+        os.remove(STORE_PATH)
+    engine = open_mlx_zero_copy_engine(
+        STORE_PATH, block_bytes=BLOCK_BYTES, cache_slots=64, max_disk_bytes=128 * 1024 * 1024, quant_bits=4
+    )
+    try:
+        ssd = MFlashSsdQsaCache(
+            engine=engine,
+            layer_idx=0,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=4,
+            kv_group_size=32,
+        )
+        k, v = make_kv(rng, 140)
+        ssd.append_kv(k, v)
+        ssd.trim(45)
+        assert ssd.offset == 95
+        ok, ov = ssd.fetch_all()
+        mx.eval(ok, ov)
+        ok_np = np.array(ok.view(mx.uint16), copy=True)
+        meta = ssd.export_metadata()
+        engine.checkpoint(full_fsync=True)
+    finally:
+        engine.close()
+
+    engine2 = open_mlx_zero_copy_engine(
+        STORE_PATH, block_bytes=BLOCK_BYTES, cache_slots=64, max_disk_bytes=128 * 1024 * 1024, quant_bits=4
+    )
+    try:
+        bad_ssd = MFlashSsdQsaCache(
+            engine=engine2,
+            layer_idx=0,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=4,
+            kv_group_size=64,
+        )
+        bad_failed = False
+        try:
+            bad_ssd.restore_metadata(meta)
+        except ValueError:
+            bad_failed = True
+        assert bad_failed, "expected ValueError on kv_group_size metadata mismatch"
+
+        ssd2 = MFlashSsdQsaCache(
+            engine=engine2,
+            layer_idx=0,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            quant_bits=4,
+            kv_group_size=32,
+        )
+        ssd2.restore_metadata(meta)
+        rk, rv = ssd2.fetch_all()
+        mx.eval(rk, rv)
+        assert np.array_equal(ok_np, np.array(rk.view(mx.uint16), copy=False))
+    finally:
+        engine2.close()
+    print("[PASS] test_int4_ssd_quantization (all 32 residues, kv_group_size 32/64/128, dynamic b2s, L=4 verify, trim+persist)")
+
+
 if __name__ == "__main__":
     try:
         for zc in [False, True]:
@@ -1156,6 +1462,7 @@ if __name__ == "__main__":
         test_raw_planner_ring_state_and_async_prefetch()
         test_batched_sparse_verify_parity()
         test_dynamic_gpu_direct_and_b2s_eviction()
+        test_int4_ssd_quantization()
         print("ALL QWEN4 SSD UNIT TESTS PASSED")
     finally:
         if os.path.exists(STORE_PATH):

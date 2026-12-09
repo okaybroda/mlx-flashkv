@@ -690,12 +690,282 @@ def _qsa_pool_gather_dynamic_gpu_i8_kernel():
     )
 
 
+@lru_cache(maxsize=None)
+def _qsa_pool_dequant_blocks_i4_kernel():
+    src = r"""
+        uint vec_d = thread_position_in_grid.x;
+        uint bi    = thread_position_in_grid.y;
+        uint ht    = thread_position_in_grid.z;
+        uint k_cnt = threads_per_grid.y;
+        uint h     = ht >> 2;
+        uint tok   = ht & 3;
+
+        uint slot = slot_ids[bi];
+        uint qtr  = qtr_ids[bi];
+        uint pid  = page_ids[bi];
+
+        const device uint* p32 = (const device uint*)pool;
+        constexpr uint kv_stride32 = NUM_KV_HEADS * 32 * VEC_D8;
+        uint in_off = slot * (2 * kv_stride32)
+                    + h * (32 * VEC_D8)
+                    + qtr * (4 * VEC_D8)
+                    + tok * VEC_D8
+                    + vec_d;
+
+        uint tok32 = qtr * 4 + tok;
+        uint grp   = vec_d >> GRP_SHIFT;
+        uint s_k   = (((pid * (2 * NUM_KV_HEADS) + h) * 32 + tok32) * N_GROUPS + grp) * 2;
+        uint s_v   = s_k + NUM_KV_HEADS * 32 * N_GROUPS * 2;
+        float sk = float(scales[s_k]);
+        float zk = float(scales[s_k + 1]);
+        float sv = float(scales[s_v]);
+        float zv = float(scales[s_v + 1]);
+
+        uint rk = p32[in_off];
+        uint rv = p32[in_off + kv_stride32];
+        uint out_base = (((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d) * 8;
+        for (int j = 0; j < 4; ++j) {
+            uint bk = (rk >> (8 * j)) & 0xFFu;
+            uint bv = (rv >> (8 * j)) & 0xFFu;
+            out_k[out_base + 2 * j]     = static_cast<T_OUT>(float(bk & 0xFu) * sk + zk);
+            out_k[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bk >> 4) * sk + zk);
+            out_v[out_base + 2 * j]     = static_cast<T_OUT>(float(bv & 0xFu) * sv + zv);
+            out_v[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bv >> 4) * sv + zv);
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="qsa_pool_dequant_blocks_i4",
+        input_names=["pool", "scales", "slot_ids", "qtr_ids", "page_ids"],
+        output_names=["out_k", "out_v"],
+        source=src,
+    )
+
+
+@lru_cache(maxsize=None)
+def _qsa_pool_dequant_pages_i4_kernel():
+    src = r"""
+        uint vec_d = thread_position_in_grid.x;
+        uint bi    = thread_position_in_grid.y;
+        uint ht    = thread_position_in_grid.z;
+        uint n_pg  = threads_per_grid.y;
+        uint h     = ht >> 5;
+        uint tok32 = ht & 31;
+
+        uint slot = slot_ids[bi];
+        const device uint* p32 = (const device uint*)pool;
+        constexpr uint kv_stride32 = NUM_KV_HEADS * 32 * VEC_D8;
+        uint in_off = slot * (2 * kv_stride32)
+                    + h * (32 * VEC_D8)
+                    + tok32 * VEC_D8
+                    + vec_d;
+
+        uint grp = vec_d >> GRP_SHIFT;
+        uint s_k = (((bi * (2 * NUM_KV_HEADS) + h) * 32 + tok32) * N_GROUPS + grp) * 2;
+        uint s_v = s_k + NUM_KV_HEADS * 32 * N_GROUPS * 2;
+        float sk = float(scales[s_k]);
+        float zk = float(scales[s_k + 1]);
+        float sv = float(scales[s_v]);
+        float zv = float(scales[s_v + 1]);
+
+        uint rk = p32[in_off];
+        uint rv = p32[in_off + kv_stride32];
+        uint out_base = (((h * n_pg + bi) * 32 + tok32) * VEC_D8 + vec_d) * 8;
+        for (int j = 0; j < 4; ++j) {
+            uint bk = (rk >> (8 * j)) & 0xFFu;
+            uint bv = (rv >> (8 * j)) & 0xFFu;
+            out_k[out_base + 2 * j]     = static_cast<T_OUT>(float(bk & 0xFu) * sk + zk);
+            out_k[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bk >> 4) * sk + zk);
+            out_v[out_base + 2 * j]     = static_cast<T_OUT>(float(bv & 0xFu) * sv + zv);
+            out_v[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bv >> 4) * sv + zv);
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="qsa_pool_dequant_pages_i4",
+        input_names=["pool", "scales", "slot_ids"],
+        output_names=["out_k", "out_v"],
+        source=src,
+    )
+
+
+@lru_cache(maxsize=None)
+def _qsa_pool_gather_direct_gpu_i4_kernel():
+    src = r"""
+        uint vec_d = thread_position_in_grid.x;
+        uint bi    = thread_position_in_grid.y;
+        uint ht    = thread_position_in_grid.z;
+        uint k_cnt = threads_per_grid.y;
+        uint h     = ht >> 2;
+        uint tok   = ht & 3;
+
+        int qb = selected_blocks[bi];
+        int n_ssd_qsa  = limits[0];
+        int n_comp_qsa = limits[1];
+        uint out_base = (((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d) * 8;
+
+        if (qb >= 0 && qb < n_ssd_qsa) {
+            uint pid  = uint(qb) >> 3;
+            uint qtr  = uint(qb) & 7;
+            uint slot = page_to_slot[pid];
+            const device uint* p32 = (const device uint*)pool;
+            constexpr uint kv_stride32 = NUM_KV_HEADS * 32 * VEC_D8;
+            uint in_off = slot * (2 * kv_stride32)
+                        + h * (32 * VEC_D8)
+                        + qtr * (4 * VEC_D8)
+                        + tok * VEC_D8
+                        + vec_d;
+            uint tok32 = qtr * 4 + tok;
+            uint grp   = vec_d >> GRP_SHIFT;
+            uint s_k   = (((pid * (2 * NUM_KV_HEADS) + h) * 32 + tok32) * N_GROUPS + grp) * 2;
+            uint s_v   = s_k + NUM_KV_HEADS * 32 * N_GROUPS * 2;
+            float sk = float(scales[s_k]);
+            float zk = float(scales[s_k + 1]);
+            float sv = float(scales[s_v]);
+            float zv = float(scales[s_v + 1]);
+            uint rk = p32[in_off];
+            uint rv = p32[in_off + kv_stride32];
+            for (int j = 0; j < 4; ++j) {
+                uint bk = (rk >> (8 * j)) & 0xFFu;
+                uint bv = (rv >> (8 * j)) & 0xFFu;
+                out_k[out_base + 2 * j]     = static_cast<T_OUT>(float(bk & 0xFu) * sk + zk);
+                out_k[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bk >> 4) * sk + zk);
+                out_v[out_base + 2 * j]     = static_cast<T_OUT>(float(bv & 0xFu) * sv + zv);
+                out_v[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bv >> 4) * sv + zv);
+            }
+        } else if (qb >= n_ssd_qsa && qb < n_comp_qsa) {
+            uint t_tok = uint(qb - n_ssd_qsa) * 4 + tok;
+            const device uint4* tk4 = (const device uint4*)tail_k_pad;
+            const device uint4* tv4 = (const device uint4*)tail_v_pad;
+            device uint4* ok4 = (device uint4*)out_k;
+            device uint4* ov4 = (device uint4*)out_v;
+            uint toff = (h * 32 + t_tok) * VEC_D8 + vec_d;
+            uint o4   = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+            ok4[o4] = tk4[toff];
+            ov4[o4] = tv4[toff];
+        } else {
+            device uint4* ok4 = (device uint4*)out_k;
+            device uint4* ov4 = (device uint4*)out_v;
+            uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+            ok4[o4] = uint4(0);
+            ov4[o4] = uint4(0);
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="qsa_pool_gather_direct_gpu_i4",
+        input_names=[
+            "pool",
+            "scales",
+            "page_to_slot",
+            "selected_blocks",
+            "tail_k_pad",
+            "tail_v_pad",
+            "limits",
+        ],
+        output_names=["out_k", "out_v"],
+        source=src,
+    )
+
+
+@lru_cache(maxsize=None)
+def _qsa_pool_gather_dynamic_gpu_i4_kernel():
+    src = r"""
+        uint vec_d = thread_position_in_grid.x;
+        uint bi    = thread_position_in_grid.y;
+        uint ht    = thread_position_in_grid.z;
+        uint k_cnt = threads_per_grid.y;
+        uint h     = ht >> 2;
+        uint tok   = ht & 3;
+
+        int qb = selected_blocks[bi];
+        int n_ssd_qsa  = limits[0];
+        int n_comp_qsa = limits[1];
+        uint b2s_len   = uint(limits[2]);
+        uint out_base  = (((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d) * 8;
+
+        uint is_miss = 0u;
+        if (qb >= 0 && qb < n_ssd_qsa) {
+            uint pid  = uint(qb) >> 3;
+            uint qtr  = uint(qb) & 7;
+            uint gid  = layer_gids[pid];
+            uint slot = (gid < b2s_len) ? block_to_slot[gid] : 0xFFFFFFFFu;
+            if (slot == 0xFFFFFFFFu) {
+                is_miss = 1u;
+                device uint4* ok4 = (device uint4*)out_k;
+                device uint4* ov4 = (device uint4*)out_v;
+                uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+                ok4[o4] = uint4(0);
+                ov4[o4] = uint4(0);
+            } else {
+                const device uint* p32 = (const device uint*)pool;
+                constexpr uint kv_stride32 = NUM_KV_HEADS * 32 * VEC_D8;
+                uint in_off = slot * (2 * kv_stride32)
+                            + h * (32 * VEC_D8)
+                            + qtr * (4 * VEC_D8)
+                            + tok * VEC_D8
+                            + vec_d;
+                uint tok32 = qtr * 4 + tok;
+                uint grp   = vec_d >> GRP_SHIFT;
+                uint s_k   = (((pid * (2 * NUM_KV_HEADS) + h) * 32 + tok32) * N_GROUPS + grp) * 2;
+                uint s_v   = s_k + NUM_KV_HEADS * 32 * N_GROUPS * 2;
+                float sk = float(scales[s_k]);
+                float zk = float(scales[s_k + 1]);
+                float sv = float(scales[s_v]);
+                float zv = float(scales[s_v + 1]);
+                uint rk = p32[in_off];
+                uint rv = p32[in_off + kv_stride32];
+                for (int j = 0; j < 4; ++j) {
+                    uint bk = (rk >> (8 * j)) & 0xFFu;
+                    uint bv = (rv >> (8 * j)) & 0xFFu;
+                    out_k[out_base + 2 * j]     = static_cast<T_OUT>(float(bk & 0xFu) * sk + zk);
+                    out_k[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bk >> 4) * sk + zk);
+                    out_v[out_base + 2 * j]     = static_cast<T_OUT>(float(bv & 0xFu) * sv + zv);
+                    out_v[out_base + 2 * j + 1] = static_cast<T_OUT>(float(bv >> 4) * sv + zv);
+                }
+            }
+        } else if (qb >= n_ssd_qsa && qb < n_comp_qsa) {
+            uint t_tok = uint(qb - n_ssd_qsa) * 4 + tok;
+            const device uint4* tk4 = (const device uint4*)tail_k_pad;
+            const device uint4* tv4 = (const device uint4*)tail_v_pad;
+            device uint4* ok4 = (device uint4*)out_k;
+            device uint4* ov4 = (device uint4*)out_v;
+            uint toff = (h * 32 + t_tok) * VEC_D8 + vec_d;
+            uint o4   = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+            ok4[o4] = tk4[toff];
+            ov4[o4] = tv4[toff];
+        } else {
+            device uint4* ok4 = (device uint4*)out_k;
+            device uint4* ov4 = (device uint4*)out_v;
+            uint o4 = ((h * k_cnt + bi) * 4 + tok) * VEC_D8 + vec_d;
+            ok4[o4] = uint4(0);
+            ov4[o4] = uint4(0);
+        }
+        if (vec_d == 0 && ht == 0) {
+            miss_mask[bi] = uchar(is_miss);
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="qsa_pool_gather_dynamic_gpu_i4",
+        input_names=[
+            "pool",
+            "scales",
+            "layer_gids",
+            "block_to_slot",
+            "selected_blocks",
+            "tail_k_pad",
+            "tail_v_pad",
+            "limits",
+        ],
+        output_names=["out_k", "out_v", "miss_mask"],
+        source=src,
+    )
+
+
 @dataclass
 class MFlashSsdConfig:
     """Validated runtime configuration for MFlashKV-Mac SSD QSA KV offloading."""
 
     store_path: str | Path
     quant_bits: int = 16
+    kv_group_size: int = 64
     warm_writes: bool = True
     gpu_direct_hit: bool = False
     sparse_prefill: bool = True
@@ -709,8 +979,17 @@ class MFlashSsdConfig:
     head_dim: int = 256
 
     def __post_init__(self) -> None:
-        if self.quant_bits not in (8, 16):
-            raise ValueError(f"quant_bits must be 8 or 16, got {self.quant_bits}")
+        if self.quant_bits not in (4, 8, 16):
+            raise ValueError(f"quant_bits must be 4, 8, or 16, got {self.quant_bits}")
+        if self.quant_bits == 4:
+            if (
+                self.kv_group_size < 8
+                or (self.kv_group_size & (self.kv_group_size - 1)) != 0
+                or (self.head_dim % self.kv_group_size) != 0
+            ):
+                raise ValueError(
+                    f"quant_bits=4 requires power-of-2 kv_group_size >= 8 dividing head_dim={self.head_dim}, got {self.kv_group_size}"
+                )
         if self.gpu_direct_hit and not self.warm_writes:
             raise ValueError("gpu_direct_hit=True requires warm_writes=True")
         if self.ple_cache_rows < 0:
@@ -782,6 +1061,33 @@ class MFlashSsdConfig:
             max_disk_bytes=max_disk_bytes,
         )
 
+    @classmethod
+    def int4_turbo(
+        cls,
+        store_path: str | Path,
+        *,
+        hot_pool_mib: int = 128,
+        max_disk_bytes: int = 8 * (1024**3),
+        kv_group_size: int = 64,
+        gpu_direct_hit: bool = True,
+        sparse_prefill: bool = True,
+        async_prefetch: bool = False,
+        ple_cache_rows: int = 65536,
+    ) -> "MFlashSsdConfig":
+        """4x SSD/hot-pool capacity 4-bit preset (`quant_bits=4, warm_writes=True, gpu_direct_hit=True`)."""
+        return cls(
+            store_path=store_path,
+            quant_bits=4,
+            kv_group_size=kv_group_size,
+            warm_writes=True,
+            gpu_direct_hit=gpu_direct_hit,
+            sparse_prefill=sparse_prefill,
+            async_prefetch=async_prefetch,
+            ple_cache_rows=ple_cache_rows,
+            hot_pool_mib=hot_pool_mib,
+            max_disk_bytes=max_disk_bytes,
+        )
+
 
 def open_mlx_zero_copy_engine(
     path: str | Path | None = None,
@@ -806,18 +1112,19 @@ def open_mlx_zero_copy_engine(
     elif path is None:
         raise ValueError("Either path or config must be provided")
 
-    if quant_bits not in (8, 16):
-        raise ValueError(f"Unsupported quant_bits={quant_bits}; expected 8 or 16")
-    qsa_per_page = 4 if quant_bits == 8 else 2
+    if quant_bits not in (4, 8, 16):
+        raise ValueError(f"Unsupported quant_bits={quant_bits}; expected 4, 8, or 16")
+    qsa_per_page = {16: 2, 8: 4, 4: 8}[quant_bits]
     tokens_per_page = qsa_per_page * QSA_BLOCK_TOKENS
-    elem_bytes = 1 if quant_bits == 8 else 2
-    expected = 2 * num_kv_heads * tokens_per_page * head_dim * elem_bytes
+    packed_dim = head_dim // 2 if quant_bits == 4 else head_dim
+    elem_bytes = 2 if quant_bits == 16 else 1
+    expected = 2 * num_kv_heads * tokens_per_page * packed_dim * elem_bytes
     if block_bytes != expected:
         raise ValueError(f"block_bytes={block_bytes} != expected {expected}")
 
-    pool_dtype = mx.int8 if quant_bits == 8 else mx.uint16
+    pool_dtype = mx.uint16 if quant_bits == 16 else (mx.int8 if quant_bits == 8 else mx.uint8)
     pool_arr = mx.zeros(
-        (cache_slots, 2, num_kv_heads, qsa_per_page, QSA_BLOCK_TOKENS, head_dim), dtype=pool_dtype
+        (cache_slots, 2, num_kv_heads, qsa_per_page, QSA_BLOCK_TOKENS, packed_dim), dtype=pool_dtype
     )
     mx.eval(pool_arr)
     mv = memoryview(pool_arr)
@@ -834,7 +1141,7 @@ def open_mlx_zero_copy_engine(
         external_pool_bytes=int(np_view.nbytes),
         external_pool_owner=(pool_arr, mv, np_view),
     )
-    engine.mlx_pool = pool_arr if quant_bits == 8 else pool_arr.view(mx.bfloat16)
+    engine.mlx_pool = pool_arr.view(mx.bfloat16) if quant_bits == 16 else pool_arr
     engine.mlx_pool_quant_bits = quant_bits
     engine.zero_copy_gpu = True
     engine._pending_gpu_gather = None
@@ -882,13 +1189,22 @@ class MFlashSsdQsaCache(_BaseCache):
         head_dim: int = 256,
         *,
         quant_bits: int = 16,
+        kv_group_size: int = 64,
         warm_writes: bool = True,
         gpu_direct_hit: bool = False,
         sparse_prefill: bool = True,
         async_prefetch: bool = False,
     ) -> None:
-        if quant_bits not in (8, 16):
-            raise ValueError(f"quant_bits must be 8 or 16, got {quant_bits}")
+        if quant_bits not in (4, 8, 16):
+            raise ValueError(f"quant_bits must be 4, 8, or 16, got {quant_bits}")
+        if quant_bits == 4 and (
+            kv_group_size < 8
+            or (kv_group_size & (kv_group_size - 1)) != 0
+            or (head_dim % kv_group_size) != 0
+        ):
+            raise ValueError(
+                f"quant_bits=4 requires power-of-2 kv_group_size >= 8 dividing head_dim={head_dim}, got {kv_group_size}"
+            )
         pool_qb = getattr(engine, "mlx_pool_quant_bits", None)
         if pool_qb is not None and pool_qb != quant_bits:
             raise ValueError(
@@ -902,6 +1218,9 @@ class MFlashSsdQsaCache(_BaseCache):
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.quant_bits = quant_bits
+        self.kv_group_size = kv_group_size
+        self._kv_n_groups = max(1, head_dim // kv_group_size)
+        self._kv_grp_shift = max(0, (kv_group_size // 8).bit_length() - 1)
         self.warm_writes = warm_writes
         self.gpu_direct_hit = gpu_direct_hit
         self.sparse_prefill = sparse_prefill
@@ -909,12 +1228,13 @@ class MFlashSsdQsaCache(_BaseCache):
         self._next_qsa_cache: Optional["MFlashSsdQsaCache"] = None
         self._last_decode_gids: Optional[np.ndarray] = None
 
-        self.qsa_per_page = 4 if quant_bits == 8 else 2
-        self.qsa_shift = 2 if quant_bits == 8 else 1
+        self.qsa_per_page = {16: 2, 8: 4, 4: 8}[quant_bits]
+        self.qsa_shift = {16: 1, 8: 2, 4: 3}[quant_bits]
         self.qsa_mask = self.qsa_per_page - 1
         self.tokens_per_page = self.qsa_per_page * QSA_BLOCK_TOKENS
-        elem_bytes = 1 if quant_bits == 8 else 2
-        expected_page_bytes = 2 * num_kv_heads * self.tokens_per_page * head_dim * elem_bytes
+        packed_dim = head_dim // 2 if quant_bits == 4 else head_dim
+        elem_bytes = 2 if quant_bits == 16 else 1
+        expected_page_bytes = 2 * num_kv_heads * self.tokens_per_page * packed_dim * elem_bytes
         if expected_page_bytes != engine.block_bytes:
             raise ValueError(
                 f"Page size mismatch: KV page needs {expected_page_bytes} bytes, "
@@ -1136,6 +1456,74 @@ class MFlashSsdQsaCache(_BaseCache):
             )
             return mx.stack([fk.view(mx.uint16), fv.view(mx.uint16)], axis=1), None
 
+        if self.quant_bits == 4:
+            # Asymmetric configurable group-wise 4-bit quantization for 32 tokens/page
+            n_groups = self._kv_n_groups
+            g_sz = self.kv_group_size
+            k_f = (
+                cur_k[0, :, :flush_tokens, :]
+                .reshape(self.num_kv_heads, n_full_pages, 32, n_groups, g_sz)
+                .transpose(1, 0, 2, 3, 4)
+                .astype(mx.float32)
+            )
+            v_f = (
+                cur_v[0, :, :flush_tokens, :]
+                .reshape(self.num_kv_heads, n_full_pages, 32, n_groups, g_sz)
+                .transpose(1, 0, 2, 3, 4)
+                .astype(mx.float32)
+            )
+            k_min, k_max = mx.min(k_f, axis=-1), mx.max(k_f, axis=-1)
+            v_min, v_max = mx.min(v_f, axis=-1), mx.max(v_f, axis=-1)
+            sk_bf16 = (mx.maximum(k_max - k_min, 1e-6) / 15.0).astype(mx.bfloat16)
+            zk_bf16 = k_min.astype(mx.bfloat16)
+            sv_bf16 = (mx.maximum(v_max - v_min, 1e-6) / 15.0).astype(mx.bfloat16)
+            zv_bf16 = v_min.astype(mx.bfloat16)
+            qk = (
+                mx.clip(
+                    mx.round(
+                        (k_f - zk_bf16[..., None].astype(mx.float32))
+                        / sk_bf16[..., None].astype(mx.float32)
+                    ),
+                    0.0,
+                    15.0,
+                )
+                .astype(mx.uint8)
+                .reshape(
+                    n_full_pages,
+                    self.num_kv_heads,
+                    8,
+                    QSA_BLOCK_TOKENS,
+                    self.head_dim // 2,
+                    2,
+                )
+            )
+            qv = (
+                mx.clip(
+                    mx.round(
+                        (v_f - zv_bf16[..., None].astype(mx.float32))
+                        / sv_bf16[..., None].astype(mx.float32)
+                    ),
+                    0.0,
+                    15.0,
+                )
+                .astype(mx.uint8)
+                .reshape(
+                    n_full_pages,
+                    self.num_kv_heads,
+                    8,
+                    QSA_BLOCK_TOKENS,
+                    self.head_dim // 2,
+                    2,
+                )
+            )
+            pk = qk[..., 0] | (qk[..., 1] << 4)
+            pv = qv[..., 0] | (qv[..., 1] << 4)
+            packed = mx.stack([pk, pv], axis=1)  # (n_full, 2, H_kv, 8, 4, D//2) uint8
+            sk_pair = mx.stack([sk_bf16, zk_bf16], axis=-1)
+            sv_pair = mx.stack([sv_bf16, zv_bf16], axis=-1)
+            scales = mx.stack([sk_pair, sv_pair], axis=1)  # (n_full, 2, H_kv, 32, n_groups, 2) bf16
+            return packed, scales
+
         # Symmetric per-token int8 quantization for 16 tokens/page
         k_sl = (
             cur_k[0, :, :flush_tokens, :]
@@ -1251,6 +1639,60 @@ class MFlashSsdQsaCache(_BaseCache):
             v_i8.astype(mx.float32) * sv.astype(mx.float32)
         ).astype(mx.bfloat16)
 
+    def _i4_template(self) -> list[tuple[str, Any]]:
+        return [
+            ("T_OUT", mx.bfloat16),
+            ("NUM_KV_HEADS", self.num_kv_heads),
+            ("VEC_D8", self.head_dim // 8),
+            ("N_GROUPS", self._kv_n_groups),
+            ("GRP_SHIFT", self._kv_grp_shift),
+        ]
+
+    def _fetch_ssd_pages_dequant_cpu_i4(self, idx_arr: np.ndarray, global_ids: np.ndarray) -> tuple[mx.array, mx.array]:
+        n = int(idx_arr.size)
+        half_d = self.head_dim // 2
+        page_head_bytes = self.tokens_per_page * half_d
+        elems_packed = self.num_kv_heads * n * page_head_bytes
+        k_flat = np.empty(elems_packed, dtype=np.uint8)
+        v_flat = np.empty(elems_packed, dtype=np.uint8)
+        chunk_cap = max(1, (self.engine.cache_slots - 2) // 2)
+        pos = 0
+        while pos < n:
+            sub = global_ids[pos : pos + chunk_cap].tolist()
+            slots, _, _ = self.engine.submit_reads(sub)
+            self.engine.finish_reads()
+            for j, sl in enumerate(slots):
+                raw = np.frombuffer(self.engine.slot_view(sl), dtype=np.uint8).reshape(
+                    2, self.num_kv_heads, page_head_bytes
+                )
+                for h in range(self.num_kv_heads):
+                    dst_off = (h * n + pos + j) * page_head_bytes
+                    k_flat[dst_off : dst_off + page_head_bytes] = raw[0, h]
+                    v_flat[dst_off : dst_off + page_head_bytes] = raw[1, h]
+            pos += len(sub)
+
+        def _unpack_and_dequant(flat_u8: np.ndarray, sc_pair: mx.array) -> mx.array:
+            p = flat_u8.reshape(1, self.num_kv_heads, n * 32, half_d)
+            unp = np.empty((1, self.num_kv_heads, n * 32, half_d, 2), dtype=np.uint8)
+            unp[..., 0] = p & 0x0F
+            unp[..., 1] = p >> 4
+            q = mx.array(unp.reshape(1, self.num_kv_heads, n * 32, self._kv_n_groups, self.kv_group_size))
+            sc = sc_pair[..., 0:1].astype(mx.float32)
+            zp = sc_pair[..., 1:2].astype(mx.float32)
+            return (q.astype(mx.float32) * sc + zp).reshape(
+                1, self.num_kv_heads, n * 32, self.head_dim
+            ).astype(mx.bfloat16)
+
+        assert self._scales_mx is not None
+        scales_sel = self._scales_mx[mx.array(idx_arr, dtype=mx.int32)]  # (n, 2, H_kv, 32, n_groups, 2)
+        sc_k = scales_sel[:, 0].transpose(1, 0, 2, 3, 4).reshape(
+            1, self.num_kv_heads, n * 32, self._kv_n_groups, 2
+        )
+        sc_v = scales_sel[:, 1].transpose(1, 0, 2, 3, 4).reshape(
+            1, self.num_kv_heads, n * 32, self._kv_n_groups, 2
+        )
+        return _unpack_and_dequant(k_flat, sc_k), _unpack_and_dequant(v_flat, sc_v)
+
     def _fetch_ssd_pages(self, page_indices: list[int] | np.ndarray) -> tuple[mx.array, mx.array]:
         """Read `page_indices` (0-based within this layer) via zero-copy Metal or Rust gather."""
         idx_arr = np.asarray(page_indices, dtype=np.intp)
@@ -1294,21 +1736,34 @@ class MFlashSsdQsaCache(_BaseCache):
                 else:
                     assert self._scales_mx is not None
                     scales_sel = self._scales_mx[mx.array(sub_idx, dtype=mx.int32)]
-                    wk, wv = _qsa_pool_dequant_pages_i8_kernel()(
-                        inputs=[pool, mx.contiguous(scales_sel), slots_mx],
-                        template=[
-                            ("T_OUT", mx.bfloat16),
-                            ("NUM_KV_HEADS", self.num_kv_heads),
-                            ("VEC_D8", vec_d),
-                        ],
-                        grid=(vec_d, sub_n, self.num_kv_heads * self.tokens_per_page),
-                        threadgroup=(vec_d, 1, 1),
-                        output_shapes=[
-                            (1, self.num_kv_heads, sub_n * self.tokens_per_page, self.head_dim),
-                            (1, self.num_kv_heads, sub_n * self.tokens_per_page, self.head_dim),
-                        ],
-                        output_dtypes=[mx.bfloat16, mx.bfloat16],
-                    )
+                    if self.quant_bits == 4:
+                        wk, wv = _qsa_pool_dequant_pages_i4_kernel()(
+                            inputs=[pool, mx.contiguous(scales_sel), slots_mx],
+                            template=self._i4_template(),
+                            grid=(vec_d, sub_n, self.num_kv_heads * self.tokens_per_page),
+                            threadgroup=(vec_d, 1, 1),
+                            output_shapes=[
+                                (1, self.num_kv_heads, sub_n * self.tokens_per_page, self.head_dim),
+                                (1, self.num_kv_heads, sub_n * self.tokens_per_page, self.head_dim),
+                            ],
+                            output_dtypes=[mx.bfloat16, mx.bfloat16],
+                        )
+                    else:
+                        wk, wv = _qsa_pool_dequant_pages_i8_kernel()(
+                            inputs=[pool, mx.contiguous(scales_sel), slots_mx],
+                            template=[
+                                ("T_OUT", mx.bfloat16),
+                                ("NUM_KV_HEADS", self.num_kv_heads),
+                                ("VEC_D8", vec_d),
+                            ],
+                            grid=(vec_d, sub_n, self.num_kv_heads * self.tokens_per_page),
+                            threadgroup=(vec_d, 1, 1),
+                            output_shapes=[
+                                (1, self.num_kv_heads, sub_n * self.tokens_per_page, self.head_dim),
+                                (1, self.num_kv_heads, sub_n * self.tokens_per_page, self.head_dim),
+                            ],
+                            output_dtypes=[mx.bfloat16, mx.bfloat16],
+                        )
                 self._record_gpu_gather(wk, wv)
                 wave_k.append(wk)
                 wave_v.append(wv)
@@ -1318,6 +1773,8 @@ class MFlashSsdQsaCache(_BaseCache):
             self._drain_pending_gpu_gather()
             return mx.concatenate(wave_k, axis=2), mx.concatenate(wave_v, axis=2)
 
+        if self.quant_bits == 4:
+            return self._fetch_ssd_pages_dequant_cpu_i4(idx_arr, global_ids)
         if self.quant_bits == 8:
             return self._fetch_ssd_pages_dequant_cpu_i8(idx_arr, global_ids)
 
@@ -1356,21 +1813,34 @@ class MFlashSsdQsaCache(_BaseCache):
         else:
             assert self._scales_mx is not None
             pids_mx = mx.array(np.ascontiguousarray(pids_local_u32, dtype=np.uint32))
-            ok, ov = _qsa_pool_dequant_blocks_i8_kernel()(
-                inputs=[pool, self._scales_mx, slots_mx, qtr_mx, pids_mx],
-                template=[
-                    ("T_OUT", mx.bfloat16),
-                    ("NUM_KV_HEADS", self.num_kv_heads),
-                    ("VEC_D8", vec_d),
-                ],
-                grid=(vec_d, n_qsa, self.num_kv_heads * QSA_BLOCK_TOKENS),
-                threadgroup=(vec_d, 1, 1),
-                output_shapes=[
-                    (1, self.num_kv_heads, n_qsa * QSA_BLOCK_TOKENS, self.head_dim),
-                    (1, self.num_kv_heads, n_qsa * QSA_BLOCK_TOKENS, self.head_dim),
-                ],
-                output_dtypes=[mx.bfloat16, mx.bfloat16],
-            )
+            if self.quant_bits == 4:
+                ok, ov = _qsa_pool_dequant_blocks_i4_kernel()(
+                    inputs=[pool, self._scales_mx, slots_mx, qtr_mx, pids_mx],
+                    template=self._i4_template(),
+                    grid=(vec_d, n_qsa, self.num_kv_heads * QSA_BLOCK_TOKENS),
+                    threadgroup=(vec_d, 1, 1),
+                    output_shapes=[
+                        (1, self.num_kv_heads, n_qsa * QSA_BLOCK_TOKENS, self.head_dim),
+                        (1, self.num_kv_heads, n_qsa * QSA_BLOCK_TOKENS, self.head_dim),
+                    ],
+                    output_dtypes=[mx.bfloat16, mx.bfloat16],
+                )
+            else:
+                ok, ov = _qsa_pool_dequant_blocks_i8_kernel()(
+                    inputs=[pool, self._scales_mx, slots_mx, qtr_mx, pids_mx],
+                    template=[
+                        ("T_OUT", mx.bfloat16),
+                        ("NUM_KV_HEADS", self.num_kv_heads),
+                        ("VEC_D8", vec_d),
+                    ],
+                    grid=(vec_d, n_qsa, self.num_kv_heads * QSA_BLOCK_TOKENS),
+                    threadgroup=(vec_d, 1, 1),
+                    output_shapes=[
+                        (1, self.num_kv_heads, n_qsa * QSA_BLOCK_TOKENS, self.head_dim),
+                        (1, self.num_kv_heads, n_qsa * QSA_BLOCK_TOKENS, self.head_dim),
+                    ],
+                    output_dtypes=[mx.bfloat16, mx.bfloat16],
+                )
         self._record_gpu_gather(ok, ov)
         return ok, ov
 
@@ -1389,14 +1859,14 @@ class MFlashSsdQsaCache(_BaseCache):
         self, valid_arr: np.ndarray, unique_pages: np.ndarray, inverse_idx: np.ndarray
     ) -> tuple[mx.array, mx.array]:
         k_pages, v_pages = self._fetch_ssd_pages(unique_pages)
-        # k_pages shape: (1, H_kv, len(unique_pages) * 16, D) bfloat16
+        # k_pages shape: (1, H_kv, len(unique_pages) * tokens_per_page, D) bfloat16
         k_np = np.array(k_pages.view(mx.uint16), copy=False).reshape(
-            self.num_kv_heads, len(unique_pages), 4, QSA_BLOCK_TOKENS, self.head_dim
+            self.num_kv_heads, len(unique_pages), self.qsa_per_page, QSA_BLOCK_TOKENS, self.head_dim
         )
         v_np = np.array(v_pages.view(mx.uint16), copy=False).reshape(
-            self.num_kv_heads, len(unique_pages), 4, QSA_BLOCK_TOKENS, self.head_dim
+            self.num_kv_heads, len(unique_pages), self.qsa_per_page, QSA_BLOCK_TOKENS, self.head_dim
         )
-        qtr = valid_arr & 3
+        qtr = valid_arr & self.qsa_mask
         sk = np.ascontiguousarray(k_np[:, inverse_idx, qtr]).reshape(
             1, self.num_kv_heads, valid_arr.size * QSA_BLOCK_TOKENS, self.head_dim
         )
@@ -1456,7 +1926,7 @@ class MFlashSsdQsaCache(_BaseCache):
 
         global_ids = np.ascontiguousarray(pages_view[unique_pages], dtype=np.uint64)
         page_idx_u32 = np.ascontiguousarray(inverse_idx, dtype=np.uint32)
-        if self.quant_bits == 8:
+        if self.quant_bits in (4, 8):
             return self._fetch_qsa_block_ids_ssd_dequant_cpu_i8(valid_arr, unique_pages, inverse_idx)
 
         halves_u8 = np.ascontiguousarray(valid_arr & 1, dtype=np.uint8)
@@ -1562,16 +2032,12 @@ class MFlashSsdQsaCache(_BaseCache):
             and self.engine.eviction_count() == 0
         )
 
-    def _fetch_sparse_qsa_gpu_direct(self, selected_qsa_blocks: mx.array) -> tuple[mx.array, mx.array]:
-        self.gpu_direct_decode_calls += 1
-        pool = self._pool_bf16_or_i8()
-        assert pool is not None and self._page_to_slot_mx is not None
-
-        sb = mx.contiguous(selected_qsa_blocks[0, 0].astype(mx.int32))
-        topk = int(sb.shape[0])
+    def _dispatch_direct_gpu_gather(
+        self, pool: mx.array, sb: mx.array, topk: int
+    ) -> tuple[mx.array, mx.array]:
+        assert self._page_to_slot_mx is not None
         n_ssd_qsa = self._ssd_page_count * self.qsa_per_page
         n_comp_qsa = self.offset // QSA_BLOCK_TOKENS
-
         if self.tail_k is not None:
             t_pad = self.tokens_per_page - int(self.tail_k.shape[2])
             tk_pad = mx.pad(self.tail_k, [(0, 0), (0, 0), (0, t_pad), (0, 0)])
@@ -1581,38 +2047,50 @@ class MFlashSsdQsaCache(_BaseCache):
                 (1, self.num_kv_heads, self.tokens_per_page, self.head_dim), dtype=mx.bfloat16
             )
             tv_pad = tk_pad
-
         limits = mx.array([n_ssd_qsa, n_comp_qsa], dtype=mx.int32)
         vec_d = self.head_dim // 8
+        out_shapes = [
+            (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
+            (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
+        ]
         if self.quant_bits == 16:
-            ok, ov = _qsa_pool_gather_direct_gpu_bf16_kernel()(
+            return _qsa_pool_gather_direct_gpu_bf16_kernel()(
                 inputs=[pool, self._page_to_slot_mx, sb, tk_pad, tv_pad, limits],
                 template=[("NUM_KV_HEADS", self.num_kv_heads), ("VEC_D", vec_d)],
                 grid=(vec_d, topk, self.num_kv_heads * QSA_BLOCK_TOKENS),
                 threadgroup=(vec_d, 1, 1),
-                output_shapes=[
-                    (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
-                    (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
-                ],
+                output_shapes=out_shapes,
                 output_dtypes=[mx.bfloat16, mx.bfloat16],
             )
-        else:
-            assert self._scales_mx is not None
-            ok, ov = _qsa_pool_gather_direct_gpu_i8_kernel()(
+        assert self._scales_mx is not None
+        if self.quant_bits == 4:
+            return _qsa_pool_gather_direct_gpu_i4_kernel()(
                 inputs=[pool, self._scales_mx, self._page_to_slot_mx, sb, tk_pad, tv_pad, limits],
-                template=[
-                    ("T_OUT", mx.bfloat16),
-                    ("NUM_KV_HEADS", self.num_kv_heads),
-                    ("VEC_D8", vec_d),
-                ],
+                template=self._i4_template(),
                 grid=(vec_d, topk, self.num_kv_heads * QSA_BLOCK_TOKENS),
                 threadgroup=(vec_d, 1, 1),
-                output_shapes=[
-                    (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
-                    (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
-                ],
+                output_shapes=out_shapes,
                 output_dtypes=[mx.bfloat16, mx.bfloat16],
             )
+        return _qsa_pool_gather_direct_gpu_i8_kernel()(
+            inputs=[pool, self._scales_mx, self._page_to_slot_mx, sb, tk_pad, tv_pad, limits],
+            template=[
+                ("T_OUT", mx.bfloat16),
+                ("NUM_KV_HEADS", self.num_kv_heads),
+                ("VEC_D8", vec_d),
+            ],
+            grid=(vec_d, topk, self.num_kv_heads * QSA_BLOCK_TOKENS),
+            threadgroup=(vec_d, 1, 1),
+            output_shapes=out_shapes,
+            output_dtypes=[mx.bfloat16, mx.bfloat16],
+        )
+
+    def _fetch_sparse_qsa_gpu_direct(self, selected_qsa_blocks: mx.array) -> tuple[mx.array, mx.array]:
+        self.gpu_direct_decode_calls += 1
+        pool = self._pool_bf16_or_i8()
+        assert pool is not None and self._page_to_slot_mx is not None
+        sb = mx.contiguous(selected_qsa_blocks[0, 0].astype(mx.int32))
+        ok, ov = self._dispatch_direct_gpu_gather(pool, sb, int(sb.shape[0]))
         self.engine._pending_gpu_gather = (ok, ov)
 
         rem = self.offset % QSA_BLOCK_TOKENS
@@ -1678,22 +2156,36 @@ class MFlashSsdQsaCache(_BaseCache):
             )
         else:
             assert self._scales_mx is not None
-            ok, ov, miss_mask = _qsa_pool_gather_dynamic_gpu_i8_kernel()(
-                inputs=[pool, self._scales_mx, self._ssd_pages_mx, b2s, sb, tk_pad, tv_pad, limits],
-                template=[
-                    ("T_OUT", mx.bfloat16),
-                    ("NUM_KV_HEADS", self.num_kv_heads),
-                    ("VEC_D8", vec_d),
-                ],
-                grid=(vec_d, topk, self.num_kv_heads * QSA_BLOCK_TOKENS),
-                threadgroup=(vec_d, 1, 1),
-                output_shapes=[
-                    (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
-                    (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
-                    (topk,),
-                ],
-                output_dtypes=[mx.bfloat16, mx.bfloat16, mx.uint8],
-            )
+            if self.quant_bits == 4:
+                ok, ov, miss_mask = _qsa_pool_gather_dynamic_gpu_i4_kernel()(
+                    inputs=[pool, self._scales_mx, self._ssd_pages_mx, b2s, sb, tk_pad, tv_pad, limits],
+                    template=self._i4_template(),
+                    grid=(vec_d, topk, self.num_kv_heads * QSA_BLOCK_TOKENS),
+                    threadgroup=(vec_d, 1, 1),
+                    output_shapes=[
+                        (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
+                        (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
+                        (topk,),
+                    ],
+                    output_dtypes=[mx.bfloat16, mx.bfloat16, mx.uint8],
+                )
+            else:
+                ok, ov, miss_mask = _qsa_pool_gather_dynamic_gpu_i8_kernel()(
+                    inputs=[pool, self._scales_mx, self._ssd_pages_mx, b2s, sb, tk_pad, tv_pad, limits],
+                    template=[
+                        ("T_OUT", mx.bfloat16),
+                        ("NUM_KV_HEADS", self.num_kv_heads),
+                        ("VEC_D8", vec_d),
+                    ],
+                    grid=(vec_d, topk, self.num_kv_heads * QSA_BLOCK_TOKENS),
+                    threadgroup=(vec_d, 1, 1),
+                    output_shapes=[
+                        (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
+                        (1, self.num_kv_heads, topk * QSA_BLOCK_TOKENS, self.head_dim),
+                        (topk,),
+                    ],
+                    output_dtypes=[mx.bfloat16, mx.bfloat16, mx.uint8],
+                )
         if record_ring:
             self._record_gpu_gather(ok, ov)
         else:
@@ -1831,49 +2323,7 @@ class MFlashSsdQsaCache(_BaseCache):
             pool = self._pool_bf16_or_i8()
             assert pool is not None and self._page_to_slot_mx is not None
             sb = mx.contiguous(selected_blocks[0].reshape(-1).astype(mx.int32))
-            total_blk = L * K
-            n_ssd_qsa = self._ssd_page_count * self.qsa_per_page
-            n_comp_qsa = self.offset // QSA_BLOCK_TOKENS
-            if self.tail_k is not None:
-                t_pad = self.tokens_per_page - int(self.tail_k.shape[2])
-                tk_pad = mx.pad(self.tail_k, [(0, 0), (0, 0), (0, t_pad), (0, 0)])
-                tv_pad = mx.pad(self.tail_v, [(0, 0), (0, 0), (0, t_pad), (0, 0)])
-            else:
-                tk_pad = mx.zeros(
-                    (1, self.num_kv_heads, self.tokens_per_page, self.head_dim), dtype=mx.bfloat16
-                )
-                tv_pad = tk_pad
-            limits = mx.array([n_ssd_qsa, n_comp_qsa], dtype=mx.int32)
-            vec_d = self.head_dim // 8
-            if self.quant_bits == 16:
-                ok, ov = _qsa_pool_gather_direct_gpu_bf16_kernel()(
-                    inputs=[pool, self._page_to_slot_mx, sb, tk_pad, tv_pad, limits],
-                    template=[("NUM_KV_HEADS", self.num_kv_heads), ("VEC_D", vec_d)],
-                    grid=(vec_d, total_blk, self.num_kv_heads * QSA_BLOCK_TOKENS),
-                    threadgroup=(vec_d, 1, 1),
-                    output_shapes=[
-                        (1, self.num_kv_heads, total_blk * QSA_BLOCK_TOKENS, self.head_dim),
-                        (1, self.num_kv_heads, total_blk * QSA_BLOCK_TOKENS, self.head_dim),
-                    ],
-                    output_dtypes=[mx.bfloat16, mx.bfloat16],
-                )
-            else:
-                assert self._scales_mx is not None
-                ok, ov = _qsa_pool_gather_direct_gpu_i8_kernel()(
-                    inputs=[pool, self._scales_mx, self._page_to_slot_mx, sb, tk_pad, tv_pad, limits],
-                    template=[
-                        ("T_OUT", mx.bfloat16),
-                        ("NUM_KV_HEADS", self.num_kv_heads),
-                        ("VEC_D8", vec_d),
-                    ],
-                    grid=(vec_d, total_blk, self.num_kv_heads * QSA_BLOCK_TOKENS),
-                    threadgroup=(vec_d, 1, 1),
-                    output_shapes=[
-                        (1, self.num_kv_heads, total_blk * QSA_BLOCK_TOKENS, self.head_dim),
-                        (1, self.num_kv_heads, total_blk * QSA_BLOCK_TOKENS, self.head_dim),
-                    ],
-                    output_dtypes=[mx.bfloat16, mx.bfloat16],
-                )
+            ok, ov = self._dispatch_direct_gpu_gather(pool, sb, L * K)
             self.engine._pending_gpu_gather = (ok, ov)
 
             stride = K * QSA_BLOCK_TOKENS
@@ -2073,6 +2523,7 @@ class MFlashSsdQsaCache(_BaseCache):
             "layer_idx": self.layer_idx,
             "offset": self.offset,
             "quant_bits": self.quant_bits,
+            "kv_group_size": self.kv_group_size,
             "ssd_pages": list(self.ssd_pages),
             "tail_k": None if self.tail_k is None else np.array(self.tail_k.view(mx.uint16)),
             "tail_v": None if self.tail_v is None else np.array(self.tail_v.view(mx.uint16)),
@@ -2092,6 +2543,11 @@ class MFlashSsdQsaCache(_BaseCache):
             raise ValueError(
                 f"Metadata quant_bits={meta.get('quant_bits')} != cache quant_bits={self.quant_bits}"
             )
+        if self.quant_bits == 4 and "kv_group_size" in meta:
+            if int(meta["kv_group_size"]) != self.kv_group_size:
+                raise ValueError(
+                    f"Metadata kv_group_size={meta['kv_group_size']} != cache kv_group_size={self.kv_group_size}"
+                )
         self.offset = int(meta["offset"])
         self._sync_pages_buf_set(meta["ssd_pages"])
         self.tail_k = None if meta["tail_k"] is None else mx.array(meta["tail_k"]).view(mx.bfloat16)
@@ -2533,6 +2989,7 @@ def make_qwen4_ssd_cache(
     *,
     config: Optional[MFlashSsdConfig] = None,
     quant_bits: int = 16,
+    kv_group_size: int = 64,
     warm_writes: bool = True,
     gpu_direct_hit: bool = False,
     sparse_prefill: bool = True,
@@ -2542,6 +2999,7 @@ def make_qwen4_ssd_cache(
     """Create hybrid cache list: DeltaNet ArraysCache in RAM + MFlashSsdQsaCache on SSD."""
     if config is not None:
         quant_bits = config.quant_bits
+        kv_group_size = config.kv_group_size
         warm_writes = config.warm_writes
         gpu_direct_hit = config.gpu_direct_hit
         sparse_prefill = config.sparse_prefill
@@ -2566,6 +3024,7 @@ def make_qwen4_ssd_cache(
                 num_kv_heads=args.num_key_value_heads,
                 head_dim=args.head_dim,
                 quant_bits=quant_bits,
+                kv_group_size=kv_group_size,
                 warm_writes=warm_writes,
                 gpu_direct_hit=gpu_direct_hit,
                 sparse_prefill=sparse_prefill,
@@ -2588,6 +3047,7 @@ def create_qwen4_ssd_session(
         config = MFlashSsdConfig(
             store_path=config.store_path,
             quant_bits=config.quant_bits,
+            kv_group_size=config.kv_group_size,
             warm_writes=config.warm_writes,
             gpu_direct_hit=config.gpu_direct_hit,
             sparse_prefill=config.sparse_prefill,

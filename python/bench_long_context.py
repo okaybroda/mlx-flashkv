@@ -164,7 +164,8 @@ def main() -> None:
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL, help="HuggingFace repo ID or local path")
     parser.add_argument("--store-path", type=str, default=DEFAULT_STORE_PATH)
     parser.add_argument("--output", type=str, default=DEFAULT_RESULTS_PATH)
-    parser.add_argument("--quant-bits", type=int, default=8, choices=[8, 16])
+    parser.add_argument("--quant-bits", type=int, default=8, choices=[4, 8, 16])
+    parser.add_argument("--kv-group-size", type=int, default=64, choices=[32, 64, 128, 256])
     parser.add_argument("--hot-pool-mib", type=int, default=128)
     parser.add_argument("--gpu-direct", action="store_true", help="Enable #4b GPU-Direct zero-sync hits")
     parser.add_argument("--no-warm-writes", action="store_true")
@@ -206,6 +207,7 @@ def main() -> None:
     cfg = MFlashSsdConfig(
         store_path=args.store_path,
         quant_bits=args.quant_bits,
+        kv_group_size=args.kv_group_size,
         warm_writes=not args.no_warm_writes,
         gpu_direct_hit=args.gpu_direct,
         sparse_prefill=not args.no_sparse_prefill,
@@ -219,6 +221,7 @@ def main() -> None:
         "model": args.model,
         "config": {
             "quant_bits": cfg.quant_bits,
+            "kv_group_size": cfg.kv_group_size,
             "warm_writes": cfg.warm_writes,
             "gpu_direct_hit": cfg.gpu_direct_hit,
             "sparse_prefill": cfg.sparse_prefill,
