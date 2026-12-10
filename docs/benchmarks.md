@@ -2,6 +2,25 @@
 
 Measured on **Apple M4 Pro** (14 CPU cores = 10P + 4E, **24 GiB Unified Memory**, **16 KiB OS pages**, macOS).
 
+## Headline Benchmarks (Qwen4-35B-A3B on 24 GiB M4 Pro)
+
+| Benchmark | Model / Config | Context | Prefill / Steady Decode | QSA Cache RAM vs Full-RAM | Peak MLX Mem | Accuracy / Recall |
+|---|---|---:|---:|---|---|---|
+| Exact `bf16` + GPU-Direct | `oQ2.5e-mtp` (`128M`, `quant_bits=16, gpu_direct_hit=True`) | `4,096` | `505.7` / **`42.1 tok/s` (`112.3%` RAM)** | `12.89 MiB` vs `97.75 MiB` | `15.84 GiB` | `32/32` exact greedy tokens (`diff=0.00000`) |
+| Compact `int8` + GPU-Direct | `oQ2.5e-mtp` (`128M`, `quant_bits=8, gpu_direct_hit=True`) | `8,192` | `504.4–546.9` / **`41.41–43.0 tok/s`** (`92.6%` mean GPU) | `26.33 MiB` vs `190.41 MiB` (`7.2×`) | `15.85 GiB` | `needle_ok=True` (`"copper-falcon-492"`, `"418 Hz"`) |
+| **8K Exact `bf16` vs RAM** | `oQ2.5e-mtp` intact VLM (`exact`, `256M`, `idx16`) | `8,192` | **`550.9` / `33.78–34.10 tok/s`** *(vs `31.65` RAM)* | **`5.33 MiB` vs `190.51 MiB` (`35.7×`)** | `15.97 GiB` | **`diff=0.0`** *(exact answer + EOS, `needle_ok=True`)* |
+| **32K Exact `bf16`** | `oQ2.5e-mtp` intact VLM (`exact`, `672M` / `512M` spill) | **`32,768`** | `504.1` / **`36.55–38.74 tok/s`** (`95.9%` P95 GPU) · `482.0` / **`33.24–33.62`** (`512M`) | `20.33 MiB` QSA (`0` evict @ `672M`, `641.09M` SSD) | `16.58–16.96 GiB` | **`64/64` exact (`diff=0.0`)** |
+| **32K `u8_g32` GPU-Direct (`512M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, `gs=32, idx=16`) | **`32,768`** | **`504.6` / `42.07–43.44 tok/s` (`91.7%` mean / `95.0%` P95 GPU)** | `60.55 MiB` QSA (`0` misses/evict, `320.47M` SSD) | `16.84 GiB` | **`62/64` exact vs `bf16`** (`diff=1.5625`) |
+| **32K Prompt-Lookup Speculative (`exact` / `u8_g32`)** | `oQ2.5e-mtp` intact VLM (`mode="prompt_lookup"`, `bf16 672M` / `512M` spill / `u8_g32 512M`) | **`32,768`** | `464.8` / **`85.62 tok/s`** (`bf16 672M`) · **`72.98`** (`512M` spill) · **`88.42`** (`u8_g32`) | `20.35 MiB` (`bf16`) / `60.61 MiB` (`u8_g32`) QSA (`0` extra draft RAM) | `16.80–17.11 GiB` | **`96/96` exact greedy (`2.08×–2.58×`, `87.4%` accept)** |
+| **32K SSD Spill (`128M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast, async_prefetch=True`) | **`32,768`** | `463.8` / **`26.30 tok/s`** (`66.0%` mean / `91%` max GPU) | `545K` misses / `557K` evictions (`320 MiB` SSD) | **`16.34 GiB`** | `64/64` exact greedy match (`needle_ok=True` in Round 8) |
+| **32K Moderate Spill (`256M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, dynamic `mlx_b2s`) | **`32,768`** | `483.7` / **`31.38–31.45 tok/s`** (`73.4%` mean / `90%` max GPU) | `206K` misses / `210K` evictions (`630` dynamic calls) | **`16.71 GiB`** | `64/64` exact greedy match vs `512M` reference |
+| **32K GPU-Direct (`512M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, wired `16.5G`) | **`32,768`** | **`516.5` / `40.79–41.43 tok/s` (`93.3%` mean GPU)** | `0` misses (`646,980` hits, `320 MiB` in `512M` pool) | **`15.60–16.35 GiB`** | `64/64` exact greedy match; `29.1 tok/s` (`88.0%` GPU) w/ MTP |
+| **32K `int4_turbo` GPU-Direct (`256M`)** | `oQ2.5e-mtp` intact VLM (`quant_bits=4, index_quant_bits=8`) | **`32,768`** | **`517.3–519.6` / `38.46–40.65 tok/s` (`95.0%` p95 / `96%` max GPU)** | **`31.45 MiB`** *(w/ `idx8`)* / `122.07M` (`0` misses/evict, `160.16M` SSD) | **`15.28–15.37 GiB`** | **`needle_ok=True`** (`"amber-lynx-731"`, `"418 Hz"`) |
+| **32K `int4_turbo` Spill (`128M`)** | `oQ2.5e-mtp` intact VLM (`quant_bits=4, kv_group_size=64`) | **`32,768`** | **`515.7` / `31.63–31.73 tok/s` (`91.4%` hit, `92%` max GPU)** | **`40.7K` misses / `42.8K` evictions** (`2.89×` fewer vs LRU; `160.16 MiB` SSD) | `16.37 GiB` | **`needle_ok=True`** (`64/64` exact parity vs `256M`) |
+| **100K Zero-Eviction Needle (`512M`)** | `oQ2.5e-mtp` intact VLM (`int4_turbo, idx8`, wired `16.5G`) | **`99,999`** | **`419.5 tok/s` (`3.97 min`) / `32.85 tok/s` (`93.0%` p95 GPU)** | **`94.45 MiB` vs `2,263.52 MiB`** (**`2.12 GiB` saved, `24.0×`**, **`0` evict**) | **`16.66 GiB`** *(flat 10K→100K)* | **`needle_ok=True`** (`"amber-lynx-731"`, `"418 Hz"`) |
+| **100K `int8` Spill Needle (`512M`)** | `oQ2.5e-mtp` intact VLM (`int8_fast`, Round 8 baseline) | **`99,999`** | `163.5–442.3` (`10.82 min`) / `17.7 tok/s` (`98.6%` hit) | `316.91 MiB` vs `2,262.09 MiB` (`1.90 GiB` saved) | `15.70 GiB` *(flat 60K→100K)* | **`needle_ok=True`** *(exact sentence recalled)* |
+| **140K+ Context Push** | 2-bit Qwen4 (`512M` pool, `int8_fast`, sparse prefill) | **`140,071`** | `128.6–458.6 tok/s` prefill / `23.8 tok/s` (`100K`) | **`443.6 MiB` vs `~3,168 MiB`** | **`15.76 GiB`** *(flat 50K→140K)* | 100% sparse compacted prefill beyond `60K` |
+
 ## Safety & Honesty Guardrails
 
 - **Disk safety:** Temporary store strictly capped at **512 MiB** (auto-deleted via RAII `Drop`), verified **>= 20 GiB** free disk before creating files (`65.19 GiB` free before and after).

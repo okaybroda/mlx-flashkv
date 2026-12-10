@@ -18,11 +18,15 @@ from mlx_qwen4_ssd import (
     MFlashSsdQsaCache,
     PromptLookupDrafter,
     QSA_BLOCK_TOKENS,
+    VisionFeatureCache,
     _sample_token_from_logits,
     generate_qwen4_speculative_ssd,
     make_thinking_budget_criteria,
     open_mlx_zero_copy_engine,
+    restore_qwen4_session_state,
+    snapshot_qwen4_session_state,
 )
+from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.qwen4_exp.language import QSAKVCache
 from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
 
@@ -2145,6 +2149,240 @@ def test_sampling_top_k_top_p_presence() -> None:
     print("[PASS] test_sampling_top_k_top_p_presence")
 
 
+class _MockVisionLM(_MockRamblingLM):
+    def __init__(self) -> None:
+        self._position_ids = None
+        self._rope_deltas = None
+        self.prefill_calls: list[tuple[Any, Any, Any]] = []
+
+    def __call__(
+        self,
+        inputs: mx.array,
+        cache: list[_MockBudgetCache],
+        inputs_embeds: Any = None,
+        position_ids: Any = None,
+        rope_deltas: Any = None,
+    ) -> Any:
+        if inputs_embeds is not None:
+            self.prefill_calls.append(
+                (tuple(inputs_embeds.shape), tuple(position_ids.shape), rope_deltas.tolist())
+            )
+            assert inputs_embeds.shape[:2] == inputs.shape[:2]
+            assert position_ids.shape == (3, 1, inputs.shape[1])
+        return super().__call__(inputs, cache=cache)
+
+
+def test_multimodal_vision_prefill_and_mrope() -> None:
+    from types import SimpleNamespace
+
+    lm = _MockVisionLM()
+    prompt_ids = [10, 248056, 248056, 248056, 11, 12]
+    fake_embeds = mx.ones((1, len(prompt_ids), 8), dtype=mx.float32)
+    fake_pos = mx.broadcast_to(
+        mx.arange(len(prompt_ids), dtype=mx.int32)[None, None, :],
+        (3, 1, len(prompt_ids)),
+    )
+    fake_deltas = mx.array([[-4]], dtype=mx.int32)
+
+    class _MockVLM:
+        def get_input_embeddings(self, input_ids: mx.array, pixel_values: mx.array, **kwargs: Any):
+            assert input_ids.shape == (1, len(prompt_ids))
+            assert "image_grid_thw" in kwargs
+            return SimpleNamespace(
+                inputs_embeds=fake_embeds,
+                position_ids=fake_pos,
+                rope_deltas=fake_deltas,
+            )
+
+    caches = [_MockBudgetCache()]
+    # Override prediction on turn 1 so it stops right after 2 tokens (after image prefill)
+    caches[0].tokens = []
+    prompt_ids_end_think = [10, 248056, 248056, 248056, 11, 2]
+    gen1, st1 = generate_qwen4_speculative_ssd(
+        lm,
+        caches,
+        prompt_ids_end_think,
+        max_new_tokens=8,
+        mode="prompt_lookup",
+        chunk_size=4,
+        eos_ids={99},
+        vlm_model=_MockVLM(),
+        pixel_values=mx.zeros((4, 8), dtype=mx.float32),
+        image_grid_thw=mx.array([[1, 2, 2]], dtype=mx.int32),
+    )
+    assert len(lm.prefill_calls) == 2
+    assert lm.prefill_calls[0][0] == (1, 4, 8) and lm.prefill_calls[0][1] == (3, 1, 4)
+    assert lm.prefill_calls[1][0] == (1, 2, 8) and lm.prefill_calls[1][1] == (3, 1, 2)
+    assert lm._position_ids is fake_pos
+    assert lm._rope_deltas is fake_deltas
+    assert st1["vision_s"] >= 0.0
+    assert caches[0].offset == len(prompt_ids_end_think) + len(gen1) - 1
+
+    # Turn 2 follow-up text turn (past_offset > 0, pixel_values=None): must keep mRoPE deltas!
+    # Step the uncached EOS token first in simulated server prefix continuation, or use a fresh text delta:
+    delta_ids = [12, 13]
+    gen2, st2 = generate_qwen4_speculative_ssd(
+        lm,
+        caches,
+        delta_ids,
+        max_new_tokens=4,
+        mode="single",
+        eos_ids={99},
+    )
+    assert lm._position_ids is fake_pos, "follow-up turn must retain _position_ids"
+    assert lm._rope_deltas is fake_deltas, "follow-up turn must retain _rope_deltas"
+    assert st2["vision_s"] == 0.0
+    assert caches[0].offset == (len(prompt_ids_end_think) + len(gen1) - 1) + len(delta_ids) + len(gen2) - 1
+
+    # Fresh text-only session (past_offset == 0, pixel_values=None): must clear mRoPE state!
+    fresh_caches = [_MockBudgetCache()]
+    gen3, _ = generate_qwen4_speculative_ssd(
+        lm,
+        fresh_caches,
+        [10, 11, 2],
+        max_new_tokens=4,
+        mode="single",
+        eos_ids={99},
+    )
+    assert lm._position_ids is None and lm._rope_deltas is None
+    assert fresh_caches[0].offset == 3 + len(gen3) - 1
+    print("[PASS] test_multimodal_vision_prefill_and_mrope")
+
+
+def test_vision_cache_and_pre_think_snapshot() -> None:
+    from types import SimpleNamespace
+
+    # 1. VisionFeatureCache LRU eviction + generate_qwen4_speculative_ssd reuse
+    vc = VisionFeatureCache(max_entries=2)
+    vc.put("k1", mx.ones((2, 4)))
+    vc.put("k2", mx.ones((2, 4)) * 2)
+    assert vc.get("k1") is not None  # k1 becomes MRU; k2 becomes LRU
+    vc.put("k3", mx.ones((2, 4)) * 3)
+    assert vc.get("k2") is None, "LRU entry k2 should be evicted"
+    assert vc.get("k1") is not None and vc.get("k3") is not None
+
+    prompt_ids = [10, 248056, 248056, 11, 1]
+    fake_embeds = mx.ones((1, len(prompt_ids), 8), dtype=mx.float32)
+    fake_pos = mx.broadcast_to(mx.arange(len(prompt_ids), dtype=mx.int32)[None, None, :], (3, 1, len(prompt_ids)))
+    fake_deltas = mx.array([[-2]], dtype=mx.int32)
+
+    class _CachingVLM:
+        def __init__(self) -> None:
+            self.vision_calls = 0
+
+        def get_input_embeddings(self, input_ids: mx.array, pixel_values: mx.array, **kwargs: Any):
+            vcache = kwargs.get("vision_cache")
+            ikey = kwargs.get("_image_key")
+            cached = vcache.get(ikey) if (vcache is not None and ikey is not None) else None
+            if cached is None:
+                self.vision_calls += 1
+                cached = fake_embeds
+                if vcache is not None and ikey is not None:
+                    vcache.put(ikey, cached)
+            return SimpleNamespace(
+                inputs_embeds=cached,
+                position_ids=fake_pos,
+                rope_deltas=fake_deltas,
+            )
+
+    lm = _MockVisionLM()
+    vlm = _CachingVLM()
+    req_vc = VisionFeatureCache(max_entries=2)
+    snap_out: dict[str, Any] = {}
+    c1 = [_MockBudgetCache()]
+    gen1, _ = generate_qwen4_speculative_ssd(
+        lm,
+        c1,
+        prompt_ids,
+        max_new_tokens=4,
+        mode="single",
+        eos_ids={99},
+        vlm_model=vlm,
+        pixel_values=mx.zeros((2, 4), dtype=mx.float32),
+        vision_cache=req_vc,
+        image_key="img_A",
+        snapshot_at_prefill_index=len(prompt_ids) - 1,
+        snapshot_out=snap_out,
+    )
+    assert vlm.vision_calls == 1
+    assert snap_out and snap_out["qsa"] == {}, "captured snapshot before last prompt token"
+
+    c2 = [_MockBudgetCache()]
+    generate_qwen4_speculative_ssd(
+        lm,
+        c2,
+        prompt_ids,
+        max_new_tokens=4,
+        mode="single",
+        eos_ids={99},
+        vlm_model=vlm,
+        pixel_values=mx.zeros((2, 4), dtype=mx.float32),
+        vision_cache=req_vc,
+        image_key="img_A",
+    )
+    assert vlm.vision_calls == 1, f"expected cached vision hit, got {vlm.vision_calls}"
+
+    # 2. Real MFlashSsdQsaCache (compact_indexer=True) + ArraysCache snapshot/restore across page boundaries
+    rng = np.random.default_rng(77)
+    eng = _open_engine(cache_slots=16, zero_copy=True)
+    try:
+        qsa = MFlashSsdQsaCache(
+            eng,
+            layer_idx=0,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            compact_indexer=True,
+        )
+        arr_c = ArraysCache(size=2)
+        arr_c[0] = mx.array(rng.normal(size=(1, 4, 8)).astype(np.float32))
+        arr_c[1] = mx.array(rng.normal(size=(1, 4, 8)).astype(np.float32))
+        exp_a0 = np.array(arr_c[0], copy=True)
+        exp_a1 = np.array(arr_c[1], copy=True)
+
+        k37, v37 = make_kv(rng, 37)
+        qsa.append_kv(k37, v37)
+        rk37 = mx.array(rng.normal(size=(1, 37, 16)).astype(np.float32))
+        rp37 = mx.broadcast_to(mx.arange(37, dtype=mx.int32)[None, None, :], (3, 1, 37))
+        qsa.append_compact_indexer_raw(rk37, rp37)
+        qsa.append_compact_index_blocks(
+            mx.array(rng.normal(size=(1, 1, 37 // 4, 16)).astype(np.float32)), ratio=4
+        )
+        assert qsa.offset == 37
+        exp_rt = np.array(qsa._index_raw_tail, copy=True)
+        exp_pt = np.array(qsa._index_pos_tail, copy=True)
+
+        fake_lm = SimpleNamespace(_position_ids=rp37, _rope_deltas=fake_deltas)
+        snap = snapshot_qwen4_session_state([qsa, arr_c], fake_lm)
+
+        # Mutate past snapshot across another SSD page and indexer blocks
+        k20, v20 = make_kv(rng, 20)
+        qsa.append_kv(k20, v20)
+        qsa.append_compact_indexer_raw(
+            mx.array(rng.normal(size=(1, 20, 16)).astype(np.float32)),
+            mx.broadcast_to(mx.arange(37, 57, dtype=mx.int32)[None, None, :], (3, 1, 20)),
+        )
+        qsa.append_compact_index_blocks(
+            mx.array(rng.normal(size=(1, 1, 5, 16)).astype(np.float32)), ratio=4
+        )
+        arr_c[0] = mx.zeros_like(arr_c[0])
+        arr_c[1] = mx.zeros_like(arr_c[1])
+        fake_lm._position_ids = None
+        fake_lm._rope_deltas = None
+
+        restore_qwen4_session_state([qsa, arr_c], fake_lm, snap)
+        assert qsa.offset == 37
+        fk, fv = qsa.fetch_all()
+        assert_kv_equal(k37, v37, fk, fv, "snapshot restore kv")
+        assert np.array_equal(np.array(qsa._index_raw_tail), exp_rt)
+        assert np.array_equal(np.array(qsa._index_pos_tail), exp_pt)
+        assert np.array_equal(np.array(arr_c[0]), exp_a0)
+        assert np.array_equal(np.array(arr_c[1]), exp_a1)
+        assert fake_lm._position_ids is rp37 and fake_lm._rope_deltas is fake_deltas
+    finally:
+        eng.close()
+    print("[PASS] test_vision_cache_and_pre_think_snapshot")
+
+
 if __name__ == "__main__":
     try:
         for zc in [False, True]:
@@ -2168,6 +2406,8 @@ if __name__ == "__main__":
         test_prompt_lookup_drafter()
         test_thinking_budget_single_and_speculative()
         test_sampling_top_k_top_p_presence()
+        test_multimodal_vision_prefill_and_mrope()
+        test_vision_cache_and_pre_think_snapshot()
         print("ALL QWEN4 SSD UNIT TESTS PASSED")
     finally:
         if os.path.exists(STORE_PATH):

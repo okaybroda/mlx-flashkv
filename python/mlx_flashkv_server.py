@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import gc
+import hashlib
+import io
 import json
 import os
 import re
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -19,16 +23,20 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from mlx_vlm import load as load_vlm
+from mlx_vlm.utils import prepare_inputs
+from PIL import Image
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from mlx_qwen4_ssd import (  # noqa: E402
     MFlashSsdConfig,
+    VisionFeatureCache,
     create_qwen4_ssd_session,
     enable_qwen4_extended_ple_layouts,
     generate_qwen4_speculative_ssd,
     make_thinking_budget_criteria,
+    restore_qwen4_session_state,
 )
 
 
@@ -55,6 +63,58 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: Optional[str] = None
     thinking_budget: Optional[int] = Field(default=None, ge=1)
     thinking_budget_message: Optional[str] = None
+
+
+def _load_pil_image(source: str) -> tuple[Image.Image, str]:
+    src = source.strip()
+    if src.startswith("data:"):
+        header, _, payload = src.partition(",")
+        if ";base64" not in header.lower() or not payload:
+            raise ValueError("Unsupported data: image URI (expected base64 payload).")
+        raw = base64.b64decode(payload)
+        key = hashlib.sha256(raw).hexdigest()
+        with Image.open(io.BytesIO(raw)) as img:
+            return img.convert("RGB"), key
+    if src.startswith(("http://", "https://")):
+        req = urllib.request.Request(src, headers={"User-Agent": "mlx-flashkv/1.0"})
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            raw = resp.read()
+        key = hashlib.sha256(raw).hexdigest()
+        with Image.open(io.BytesIO(raw)) as img:
+            return img.convert("RGB"), key
+    path_str = src[7:] if src.startswith("file://") else src
+    p = Path(path_str).expanduser().resolve()
+    raw = p.read_bytes()
+    key = hashlib.sha256(raw).hexdigest()
+    with Image.open(io.BytesIO(raw)) as img:
+        return img.convert("RGB"), key
+
+
+def _extract_images(messages: list[dict[str, Any]]) -> tuple[list[Image.Image], list[str]]:
+    images: list[Image.Image] = []
+    keys: list[str] = []
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            src: Optional[str] = None
+            if itype == "image_url":
+                iu = item.get("image_url")
+                if isinstance(iu, dict):
+                    src = iu.get("url")
+                elif isinstance(iu, str):
+                    src = iu
+            elif itype == "image":
+                src = item.get("image") or item.get("url")
+            if src is not None:
+                img, key = _load_pil_image(str(src))
+                images.append(img)
+                keys.append(key)
+    return images, keys
 
 
 def _normalize_tools(tools: Optional[list[dict[str, Any]]]) -> Optional[list[dict[str, Any]]]:
@@ -267,9 +327,40 @@ class MlxFlashKvRunner:
         self.default_reasoning_effort: str = (
             args.reasoning_effort if args.reasoning_effort is not None else ("low" if args.enable_thinking else "off")
         )
+        if args.max_image_pixels > 0 and hasattr(self.processor, "image_processor"):
+            ip = self.processor.image_processor
+            if hasattr(ip, "max_pixels"):
+                ip.max_pixels = int(args.max_image_pixels)
+        self.vision_cache = VisionFeatureCache(max_entries=16)
+        try:
+            ts_ids = self.tokenizer.encode("<think>", add_special_tokens=False)
+            self.think_start_id: Optional[int] = int(ts_ids[-1]) if ts_ids else None
+        except Exception:
+            self.think_start_id = None
+
         self.engine = None
         self.caches = None
         self.cached_ids: list[int] = []
+        self.cached_image_keys: list[str] = []
+        self.prefill_snapshot: Optional[dict[str, Any]] = None
+        self.prefill_snapshot_ids: list[int] = []
+
+        if not args.no_warmup:
+            self._warmup()
+
+    def _warmup(self) -> None:
+        self._reset_session()
+        assert self.caches is not None
+        generate_qwen4_speculative_ssd(
+            self.lm,
+            self.caches,
+            [10, 11, 12, 10, 11, 12],
+            max_new_tokens=4,
+            mode=self.args.mode,
+            max_draft_tokens=min(4, self.args.max_draft_tokens),
+            eos_ids=self.eos_ids,
+        )
+        self._reset_session()
 
     def _reset_session(self) -> None:
         if self.engine is not None:
@@ -277,6 +368,13 @@ class MlxFlashKvRunner:
         self.engine = None
         self.caches = None
         self.cached_ids = []
+        self.cached_image_keys = []
+        self.prefill_snapshot = None
+        self.prefill_snapshot_ids = []
+        if hasattr(self.lm, "_position_ids"):
+            self.lm._position_ids = None
+        if hasattr(self.lm, "_rope_deltas"):
+            self.lm._rope_deltas = None
         gc.collect()
         mx.clear_cache()
         if self.store_path.exists():
@@ -316,6 +414,45 @@ class MlxFlashKvRunner:
             ids = ids[0]
         return [int(x) for x in ids]
 
+    def _encode_multimodal_messages(
+        self,
+        messages: list[dict[str, Any]],
+        tools: Optional[list[dict[str, Any]]],
+        images: list[Image.Image],
+        *,
+        reasoning_effort: str,
+    ) -> tuple[list[int], Optional[mx.array], Optional[mx.array], Optional[mx.array]]:
+        norm_msgs = _normalize_messages(messages)
+        kwargs: dict[str, Any] = {
+            "tokenize": False,
+            "add_generation_prompt": True,
+            "enable_thinking": reasoning_effort != "off",
+            "reasoning_effort": reasoning_effort,
+        }
+        if tools:
+            kwargs["tools"] = tools
+        try:
+            prompt_str = self.tokenizer.apply_chat_template(norm_msgs, **kwargs)
+        except TypeError:
+            kwargs.pop("enable_thinking", None)
+            kwargs.pop("reasoning_effort", None)
+            prompt_str = self.tokenizer.apply_chat_template(norm_msgs, **kwargs)
+
+        model_inputs = prepare_inputs(
+            self.processor,
+            images=images,
+            prompts=prompt_str,
+            padding=False,
+            return_tensors="mlx",
+        )
+        prompt_ids = [int(x) for x in model_inputs["input_ids"].reshape(-1).tolist()]
+        return (
+            prompt_ids,
+            model_inputs.get("pixel_values"),
+            model_inputs.get("image_grid_thw"),
+            model_inputs.get("attention_mask"),
+        )
+
     def complete(self, req: ChatCompletionRequest) -> dict[str, Any]:
         tools = _normalize_tools(req.tools)
         max_new = int(req.max_completion_tokens or req.max_tokens or self.args.default_max_tokens)
@@ -343,23 +480,74 @@ class MlxFlashKvRunner:
             if (effort != "off" and budget is not None)
             else None
         )
+        images, image_keys = _extract_images(req.messages)
+        image_cache_key = (
+            f"px{self.args.max_image_pixels}|" + "|".join(image_keys) if image_keys else None
+        )
 
         with self.lock:
-            prompt_ids = self._encode_messages(req.messages, tools, reasoning_effort=effort)
+            if images:
+                prompt_ids, pixel_values, image_grid_thw, attention_mask = (
+                    self._encode_multimodal_messages(
+                        req.messages, tools, images, reasoning_effort=effort
+                    )
+                )
+            else:
+                prompt_ids = self._encode_messages(req.messages, tools, reasoning_effort=effort)
+                pixel_values = None
+                image_grid_thw = None
+                attention_mask = None
+
             prefix_reused = False
             if (
                 self.caches is not None
                 and self.cached_ids
+                and image_keys == self.cached_image_keys
                 and len(prompt_ids) > len(self.cached_ids)
                 and prompt_ids[: len(self.cached_ids)] == self.cached_ids
             ):
                 input_ids = prompt_ids[len(self.cached_ids) :]
                 lookup_prefix: Optional[list[int]] = list(self.cached_ids)
                 prefix_reused = True
+                run_vlm = None
+                run_pv = None
+                run_thw = None
+                run_mask = None
+            elif (
+                self.caches is not None
+                and self.prefill_snapshot is not None
+                and self.prefill_snapshot_ids
+                and image_keys == self.cached_image_keys
+                and len(prompt_ids) > len(self.prefill_snapshot_ids)
+                and prompt_ids[: len(self.prefill_snapshot_ids)] == self.prefill_snapshot_ids
+            ):
+                restore_qwen4_session_state(self.caches, self.lm, self.prefill_snapshot)
+                input_ids = prompt_ids[len(self.prefill_snapshot_ids) :]
+                lookup_prefix = list(self.prefill_snapshot_ids)
+                prefix_reused = True
+                run_vlm = None
+                run_pv = None
+                run_thw = None
+                run_mask = None
             else:
                 self._reset_session()
+                self.cached_image_keys = list(image_keys)
                 input_ids = prompt_ids
                 lookup_prefix = None
+                run_vlm = self.model if pixel_values is not None else None
+                run_pv = pixel_values
+                run_thw = image_grid_thw
+                run_mask = attention_mask
+
+            snap_idx: Optional[int] = None
+            new_snap: dict[str, Any] = {}
+            if (
+                effort != "off"
+                and self.think_start_id is not None
+                and len(input_ids) >= 2
+                and input_ids[-1] == self.think_start_id
+            ):
+                snap_idx = len(input_ids) - 1
 
             assert self.caches is not None
             gen_ids, stats = generate_qwen4_speculative_ssd(
@@ -371,6 +559,14 @@ class MlxFlashKvRunner:
                 max_draft_tokens=self.args.max_draft_tokens,
                 eos_ids=self.eos_ids,
                 lookup_prefix_ids=lookup_prefix,
+                vlm_model=run_vlm,
+                pixel_values=run_pv,
+                image_grid_thw=run_thw,
+                attention_mask=run_mask,
+                vision_cache=self.vision_cache,
+                image_key=image_cache_key,
+                snapshot_at_prefill_index=snap_idx,
+                snapshot_out=new_snap if snap_idx is not None else None,
                 temperature=temp,
                 top_p=req.top_p,
                 top_k=req.top_k,
@@ -379,6 +575,9 @@ class MlxFlashKvRunner:
             )
             # Only tokens actually stepped through lm as inputs exist in caches
             self.cached_ids = prompt_ids + (gen_ids[:-1] if len(gen_ids) > 1 else [])
+            if new_snap:
+                self.prefill_snapshot = new_snap
+                self.prefill_snapshot_ids = list(prompt_ids[:-1])
 
         raw_text = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
         for s in stop_seqs:
@@ -428,6 +627,7 @@ class MlxFlashKvRunner:
                 "reasoning_effort": effort,
                 "reasoning_tokens": reasoning_toks,
                 "thinking_budget": budget,
+                "num_images": len(images),
                 "prefix_reused": prefix_reused,
                 "delta_prefill_tokens": len(input_ids),
             },
@@ -454,6 +654,8 @@ def create_app(runner: MlxFlashKvRunner) -> FastAPI:
             "mode": runner.args.mode,
             "reasoning_effort": runner.default_reasoning_effort,
             "thinking_budget": runner.args.thinking_budget,
+            "max_image_pixels": runner.args.max_image_pixels,
+            "wired_limit_gib": runner.args.wired_limit_gib,
             "load_seconds": runner.load_seconds,
         }
 
@@ -528,7 +730,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--preset", choices=("exact", "int8_fast", "int4_turbo"), default="exact")
     ap.add_argument("--hot-pool-mib", type=int, default=None)
-    ap.add_argument("--wired-limit-gib", type=float, default=16.5)
+    ap.add_argument("--wired-limit-gib", type=float, default=14.5)
     ap.add_argument("--mode", choices=("prompt_lookup", "single"), default="prompt_lookup")
     ap.add_argument("--max-draft-tokens", type=int, default=6)
     ap.add_argument("--default-max-tokens", type=int, default=1024)
@@ -541,6 +743,8 @@ def parse_args() -> argparse.Namespace:
         default="\nOkay, I've thought enough. Let me act now.\n",
     )
     ap.add_argument("--default-temperature", type=float, default=0.0)
+    ap.add_argument("--max-image-pixels", type=int, default=786432)
+    ap.add_argument("--no-warmup", action="store_true")
     ap.add_argument("--no-async-prefetch", action="store_true")
     return ap.parse_args()
 

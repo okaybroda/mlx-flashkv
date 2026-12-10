@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import struct
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -4129,6 +4130,101 @@ def _sample_token_from_logits(
     return int(tok_arr.item())
 
 
+class VisionFeatureCache:
+    """Bounded LRU cache for evaluated vision-tower hidden states keyed by image hash."""
+
+    def __init__(self, max_entries: int = 16) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self._entries: OrderedDict[str, mx.array] = OrderedDict()
+
+    def get(self, key: Optional[str]) -> Optional[mx.array]:
+        if key is None:
+            return None
+        val = self._entries.get(key)
+        if val is not None:
+            self._entries.move_to_end(key)
+        return val
+
+    def put(self, key: str, value: mx.array) -> None:
+        if not key:
+            return
+        self._entries[key] = value
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+
+
+def _clone_opt_mx(arr: Optional[mx.array], to_eval: Optional[list[mx.array]] = None) -> Optional[mx.array]:
+    if arr is None:
+        return None
+    cloned = mx.array(arr)
+    if to_eval is not None:
+        to_eval.append(cloned)
+    return cloned
+
+
+def snapshot_qwen4_session_state(caches: list[Any], language_model: Any) -> dict[str, Any]:
+    """Snapshot QSA offsets/tail metadata and DeltaNet ArraysCache state for fast rewind."""
+    qsa_snap: dict[int, tuple[int, Optional[mx.array], Optional[mx.array], int, int]] = {}
+    arr_snap: dict[int, tuple[list[Optional[mx.array]], Any, Any]] = {}
+    to_eval: list[mx.array] = []
+
+    for idx, c in enumerate(caches):
+        if isinstance(c, MFlashSsdQsaCache):
+            qsa_snap[idx] = (
+                int(c.offset),
+                _clone_opt_mx(c._index_raw_tail, to_eval),
+                _clone_opt_mx(c._index_pos_tail, to_eval),
+                int(c._index_tail_start),
+                int(c._index_total_len),
+            )
+        elif hasattr(c, "cache") and isinstance(c.cache, list):
+            arr_snap[idx] = (
+                [_clone_opt_mx(a, to_eval) for a in c.cache],
+                getattr(c, "_left_padding_advance", 0),
+                getattr(c, "_lengths_advance", 0),
+            )
+
+    if to_eval:
+        mx.eval(*to_eval)
+
+    return {
+        "qsa": qsa_snap,
+        "arrays": arr_snap,
+        "position_ids": getattr(language_model, "_position_ids", None),
+        "rope_deltas": getattr(language_model, "_rope_deltas", None),
+    }
+
+
+def restore_qwen4_session_state(
+    caches: list[Any], language_model: Any, snapshot: dict[str, Any]
+) -> None:
+    """Restore SSD QSA caches, DeltaNet ArraysCaches, and mRoPE state from a snapshot."""
+    for idx, (target_off, raw_tail, pos_tail, tail_start, total_len) in snapshot["qsa"].items():
+        c = caches[idx]
+        trim_n = int(c.offset) - int(target_off)
+        if trim_n > 0:
+            c.trim(trim_n)
+        elif trim_n < 0:
+            raise ValueError(f"Cannot restore snapshot forward: offset={c.offset} < target={target_off}")
+        if c.compact_indexer:
+            c._index_raw_tail = _clone_opt_mx(raw_tail)
+            c._index_pos_tail = _clone_opt_mx(pos_tail)
+            c._index_tail_start = int(tail_start)
+            c._index_total_len = int(total_len)
+
+    for idx, (arrs, lpa, lna) in snapshot["arrays"].items():
+        c = caches[idx]
+        c.cache[:] = [_clone_opt_mx(a) for a in arrs]
+        c._left_padding_advance = lpa
+        c._lengths_advance = lna
+
+    if hasattr(language_model, "_position_ids"):
+        language_model._position_ids = snapshot.get("position_ids")
+    if hasattr(language_model, "_rope_deltas"):
+        language_model._rope_deltas = snapshot.get("rope_deltas")
+
+
 def generate_qwen4_speculative_ssd(
     language_model: Any,
     caches: list[Any],
@@ -4147,6 +4243,15 @@ def generate_qwen4_speculative_ssd(
     chunk_size: int = 512,
     clear_cache_interval: int = 4096,
     lookup_prefix_ids: Optional[list[int]] = None,
+    vlm_model: Optional[Any] = None,
+    pixel_values: Optional[mx.array] = None,
+    image_grid_thw: Optional[mx.array] = None,
+    video_grid_thw: Optional[mx.array] = None,
+    attention_mask: Optional[mx.array] = None,
+    vision_cache: Optional[Any] = None,
+    image_key: Optional[str] = None,
+    snapshot_at_prefill_index: Optional[int] = None,
+    snapshot_out: Optional[dict[str, Any]] = None,
     temperature: float = 0.0,
     top_p: float = 0.95,
     top_k: int = 20,
@@ -4175,6 +4280,7 @@ def generate_qwen4_speculative_ssd(
 
     if max_new_tokens <= 0:
         return [], {
+            "vision_s": 0.0,
             "prefill_s": 0.0,
             "prefill_tok_s": 0.0,
             "decode_s": 0.0,
@@ -4194,14 +4300,77 @@ def generate_qwen4_speculative_ssd(
     use_sampling = (temperature > 0.0) or (presence_penalty > 0.0)
     seen_tokens: Optional[set[int]] = set() if presence_penalty > 0.0 else None
 
+    past_offset = next(
+        (
+            int(getattr(c, "offset", 0))
+            for c in caches
+            if hasattr(c, "offset") and isinstance(getattr(c, "offset", 0), int)
+        ),
+        0,
+    )
+    full_inputs_embeds: Optional[mx.array] = None
+    full_position_ids: Optional[mx.array] = None
+    rope_deltas: Optional[mx.array] = None
+    vision_s = 0.0
+    if pixel_values is not None:
+        if vlm_model is None:
+            raise ValueError("pixel_values requires vlm_model.")
+        t_vis0 = time.perf_counter()
+        full_ids_mx = mx.array([prompt_ids], dtype=mx.int32)
+        emb_kwargs: dict[str, Any] = {}
+        if image_grid_thw is not None:
+            emb_kwargs["image_grid_thw"] = image_grid_thw
+        if video_grid_thw is not None:
+            emb_kwargs["video_grid_thw"] = video_grid_thw
+        if attention_mask is not None:
+            emb_kwargs["mask"] = attention_mask
+        if vision_cache is not None:
+            emb_kwargs["vision_cache"] = vision_cache
+        if image_key is not None:
+            emb_kwargs["_image_key"] = image_key
+        emb_features = vlm_model.get_input_embeddings(
+            full_ids_mx, pixel_values=pixel_values, **emb_kwargs
+        )
+        full_inputs_embeds = emb_features.inputs_embeds
+        full_position_ids = emb_features.position_ids
+        rope_deltas = emb_features.rope_deltas
+        mx.eval(full_inputs_embeds, full_position_ids, rope_deltas)
+        del emb_features
+        mx.clear_cache()
+        vision_s = time.perf_counter() - t_vis0
+        language_model._position_ids = full_position_ids
+        language_model._rope_deltas = rope_deltas
+    elif past_offset == 0:
+        if hasattr(language_model, "_position_ids"):
+            language_model._position_ids = None
+        if hasattr(language_model, "_rope_deltas"):
+            language_model._rope_deltas = None
+
     n_prompt = len(prompt_ids)
     t_pf0 = time.perf_counter()
     pos = 0
     first_tok = 0
     while pos < n_prompt:
         end = min(pos + chunk_size, n_prompt)
+        if snapshot_at_prefill_index is not None and pos < snapshot_at_prefill_index < end:
+            end = int(snapshot_at_prefill_index)
         chunk_mx = mx.array([prompt_ids[pos:end]], dtype=mx.int32)
-        out = language_model(chunk_mx, cache=caches)
+        if full_inputs_embeds is not None:
+            chunk_embeds = full_inputs_embeds[:, pos:end, :]
+            chunk_pos = (
+                full_position_ids[:, :, pos:end]
+                if full_position_ids.ndim == 3
+                else full_position_ids[:, pos:end]
+            )
+            out = language_model(
+                chunk_mx,
+                inputs_embeds=chunk_embeds,
+                position_ids=chunk_pos,
+                cache=caches,
+                rope_deltas=rope_deltas,
+            )
+        else:
+            out = language_model(chunk_mx, cache=caches)
         if end == n_prompt:
             if use_sampling:
                 first_tok = _sample_token_from_logits(
@@ -4218,9 +4387,19 @@ def generate_qwen4_speculative_ssd(
                 first_tok = int(tok_arr.reshape(-1).item())
         else:
             mx.eval(out.logits[0, -1])
+        if (
+            snapshot_out is not None
+            and snapshot_at_prefill_index is not None
+            and end == snapshot_at_prefill_index
+        ):
+            snapshot_out.clear()
+            snapshot_out.update(snapshot_qwen4_session_state(caches, language_model))
         pos = end
         if clear_cache_interval > 0 and (pos % clear_cache_interval == 0 or pos == n_prompt):
             mx.clear_cache()
+    full_inputs_embeds = None
+    if pixel_values is not None:
+        mx.clear_cache()
     t_pf1 = time.perf_counter()
     prefill_s = t_pf1 - t_pf0
 
@@ -4230,6 +4409,7 @@ def generate_qwen4_speculative_ssd(
     thinking_budget_triggered = False
     if eos_ids and first_tok in eos_ids:
         return generated, {
+            "vision_s": round(vision_s, 3),
             "prefill_s": round(prefill_s, 3),
             "prefill_tok_s": round(n_prompt / max(prefill_s, 1e-9), 1),
             "decode_s": 0.0,
@@ -4411,6 +4591,7 @@ def generate_qwen4_speculative_ssd(
 
     total_steps = single_token_steps + spec_rounds
     return generated, {
+        "vision_s": round(vision_s, 3),
         "prefill_s": round(prefill_s, 3),
         "prefill_tok_s": round(n_prompt / max(prefill_s, 1e-9), 1),
         "decode_s": round(decode_s, 3),
